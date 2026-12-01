@@ -125,7 +125,10 @@ class EngineTest {
             if (engine.syncState.value is SyncState.Synced) return
             delay(5)
         }
-        throw AssertionError("engine did not reach Synced within ${timeoutMs}ms")
+        throw AssertionError(
+            "engine did not reach Synced within ${timeoutMs}ms; " +
+                "state=${engine.syncState.value} lastError=${engine.lastError.value}",
+        )
     }
 
     @Test

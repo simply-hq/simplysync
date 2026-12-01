@@ -42,6 +42,12 @@ dependencies {
 
 tasks.withType<Test> {
     useJUnit()
+    // Name every test as it starts and print failures in full. A hung test
+    // otherwise shows only as a silent `:test` task until the CI job times out.
+    testLogging {
+        events("started", "failed", "skipped")
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+    }
     // The TodoList E2E package owns a long-lived mailbox runner source. Normal
     // tests discover it but skip unless the dedicated harness passes a mailbox.
     (project.findProperty("todoE2eMailbox") as String?)?.let {
