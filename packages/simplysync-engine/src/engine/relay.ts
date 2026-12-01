@@ -58,6 +58,13 @@ export function createRelaySync(
   // cursor only advances, so pruned (oldest) eventIds won't be re-pulled, and
   // applyRemoteRow is idempotent (LWW) even if one were.
   const SEEN_CAP = 50_000;
+  // Pages one pass pulls from one relay before yielding. The cursor is opaque,
+  // so the engine cannot prove a relay is moving forward; this bound is what
+  // makes a pass terminate against one that never stops handing out new
+  // cursors. An honest backlog larger than this (1,000 pages is ~1M events at
+  // the reference relay's default page size) resumes from the stored cursor
+  // on the next pass.
+  const MAX_PULL_PAGES_PER_PASS = 1_000;
   const DEFERRED_REPLAY_LIMIT = 256;
   // Long-poll. A relay that can hold a pull open says so on every pull
   // response (`x-simplysync-max-wait`, seconds). The periodic pass then asks
@@ -415,6 +422,7 @@ export function createRelaySync(
   const pullAndApply = async (
     baseUrl: string,
     waitSeconds = 0,
+    visitedCursors: ReadonlySet<string> = new Set(),
   ): Promise<PullResult> => {
     const result: PullResult = {
       changed: new Set<string>(),
@@ -510,6 +518,17 @@ export function createRelaySync(
     }
     const events = body.events as SyncEnvelope[];
     const nextCursor = body.nextCursor;
+    // A relay that hands back a cursor this pass already moved past has
+    // regressed or is cycling; following it would replay pages forever. Refuse
+    // the page before applying or recording anything, so the stored cursor
+    // stays at the last forward step and the next pass resumes from there.
+    if (nextCursor !== after && visitedCursors.has(nextCursor)) {
+      const err = new Error(
+        "pull cursor returned to one already visited in this sync",
+      ) as Error & { kind?: SyncFailureKind };
+      err.kind = "serverError";
+      throw err;
+    }
     result.pulled = events.length;
     // Forward what this relay delivers to the other configured relays, so a
     // fleet of relays converges without relaying between themselves. Events
@@ -708,10 +727,17 @@ export function createRelaySync(
             applyFailures: 0,
           };
           let firstPage = true;
-          while (true) {
+          const visitedCursors = new Set<string>([store.pullCursor(base) ?? ""]);
+          for (let pages = 0; pages < MAX_PULL_PAGES_PER_PASS; pages++) {
             const cursorBefore = store.pullCursor(base) ?? "";
-            const page = await pullAndApply(base, firstPage ? waitFor(base) : 0);
-            const advanced = (store.pullCursor(base) ?? "") !== cursorBefore;
+            const page = await pullAndApply(
+              base,
+              firstPage ? waitFor(base) : 0,
+              visitedCursors,
+            );
+            const cursorAfter = store.pullCursor(base) ?? "";
+            visitedCursors.add(cursorAfter);
+            const advanced = cursorAfter !== cursorBefore;
             // Forward-progress guard: a non-empty page that didn't advance the
             // cursor is the relay re-serving events we already have. The FIRST
             // page of a sync still counts (a resend is real pull traffic and

@@ -162,6 +162,72 @@ final class TransportSeamTests: XCTestCase {
         XCTAssertEqual(status.lastFailure?.kind, "quotaExceeded")
     }
 
+    /// Serves a fixed page behind whatever cursor `next` picks, counting pulls.
+    final class ScriptedPull: SyncTransport {
+        let id = "scripted"
+        let events: [SyncEnvelope]
+        let next: (String) -> (cursor: String, hasEvents: Bool)
+        var pulls = 0
+        init(events: [SyncEnvelope], next: @escaping (String) -> (cursor: String, hasEvents: Bool)) {
+            self.events = events
+            self.next = next
+        }
+        func push(_ events: [SyncEnvelope]) async throws -> RelayClient.PushResult {
+            RelayClient.PushResult(accepted: events.count, duplicate: 0)
+        }
+        func pull(after cursor: String) async throws -> RelayClient.PullResult {
+            pulls += 1
+            if pulls > 5_000 { throw URLError(.timedOut) } // a hang guard, not the behaviour under test
+            let (cursor, hasEvents) = next(cursor)
+            return RelayClient.PullResult(events: hasEvents ? events : [], nextCursor: cursor)
+        }
+    }
+
+    /// An engine holding one pushed row, whose relay is then swapped for `transport`.
+    private func engineWithScriptedPull(
+        _ name: String, _ make: ([SyncEnvelope]) -> ScriptedPull
+    ) async throws -> (SyncEngine, ScriptedPull) {
+        let relay = InMemoryRelay()
+        let engine = await makeEngine(name, relay: relay)
+        _ = engine.insert("todo", ["title": .string("hello")])
+        await engine.sync()
+        let ownerId = try XCTUnwrap(engine.currentOwner?.id)
+        let transport = make(relay.pull(after: "", ownerId: ownerId).events)
+        XCTAssertFalse(transport.events.isEmpty)
+        engine.transportFactory = { _, _ in transport }
+        return (engine, transport)
+    }
+
+    func testAPullCursorThatCyclesEndsThePassWithAVisibleError() async throws {
+        // Every page moves the cursor, so the unchanged-cursor guard never fires;
+        // the return to "A" is what the engine refuses.
+        let (engine, transport) = try await engineWithScriptedPull("seam-cycle") { events in
+            ScriptedPull(events: events) { after in (after == "A" ? "B" : "A", true) }
+        }
+        defer { engine.setTransports([]) }
+        await engine.sync()
+        XCTAssertEqual(transport.pulls, 3, "-> A, A -> B, then B -> A is refused")
+        XCTAssertEqual(engine.getSyncState(), .notSynced(
+            error: "pull cursor returned to one already visited in this sync", terminal: false, status: nil))
+    }
+
+    func testAPassPullsABoundedNumberOfPagesAndTheNextResumes() async throws {
+        let total = 1_500
+        let (engine, transport) = try await engineWithScriptedPull("seam-bound") { events in
+            ScriptedPull(events: events) { after in
+                let n = after.hasPrefix("p") ? Int(after.dropFirst()) ?? 0 : 0
+                return n < total ? ("p\(n + 1)", true) : (after, false)
+            }
+        }
+        defer { engine.setTransports([]) }
+        await engine.sync()
+        XCTAssertEqual(transport.pulls, 1_000, "one pass stops at the page bound")
+        guard case .synced = engine.getSyncState() else { return XCTFail("a long backlog is not an error") }
+        transport.pulls = 0
+        await engine.sync()
+        XCTAssertEqual(transport.pulls, 501, "the next pass resumes: 500 pages plus the empty one")
+    }
+
     /// An app-supplied transport has no `/v1/status`: its status comes from the
     /// last sync pass instead of an HTTP probe that could only fail.
     func testAnAppSuppliedTransportIsNotProbedOverHTTP() async throws {

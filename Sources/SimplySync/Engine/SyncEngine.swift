@@ -98,6 +98,10 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
     private let deferredScanActiveKey = "deferred:opaque:activeSchema"
     private let deferredScanCompleteKey = "deferred:opaque:completeSchema"
     private let deferredScanCursorKey = "deferred:opaque:cursor"
+    /// Pages one pass pulls from one relay before yielding (TS
+    /// `MAX_PULL_PAGES_PER_PASS`). Bounds a pass against a relay whose opaque
+    /// cursor never stops changing; an honest backlog resumes next pass.
+    private let maxPullPagesPerPass = 1_000
 
     private var bootTask: Task<Void, Never>!
     private let mnemonicKey: String
@@ -787,13 +791,19 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
                 if pushed == 0 { lock.withLock { reseedingRelays.remove(base) } }
                 // Pull every relay page as well. A non-empty page that does not
                 // advance its cursor is a relay bug/replay; stop rather than
-                // spinning forever and retry it on the next sync.
-                while true {
-                    let cursorKey = "cursor:\(base)"
+                // spinning forever and retry it on the next sync. The cursor is
+                // opaque, so a relay that keeps minting new ones cannot be told
+                // from a long backlog: the page bound ends the pass and the next
+                // one resumes from the stored cursor.
+                let cursorKey = "cursor:\(base)"
+                var visitedCursors: Set<String> = [lock.withLock { store.getMeta(cursorKey) ?? "" }]
+                for _ in 0..<maxPullPagesPerPass {
                     let before = lock.withLock { store.getMeta(cursorKey) ?? "" }
-                    let page = try await pullAndApply(base: base, identity: identity)
+                    let page = try await pullAndApply(base: base, identity: identity,
+                                                      visitedCursors: visitedCursors)
                     changed.formUnion(page.changed)
                     let after = lock.withLock { store.getMeta(cursorKey) ?? "" }
+                    visitedCursors.insert(after)
                     if page.pulled == 0 || after == before { break }
                 }
                 anySuccess = true
@@ -933,7 +943,8 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
         }
     }
 
-    private func pullAndApply(base: String, identity: Identity) async throws -> PullPage {
+    private func pullAndApply(base: String, identity: Identity,
+                              visitedCursors: Set<String> = []) async throws -> PullPage {
         let cursorKey = "cursor:\(base)"
         let after = lock.withLock { store.getMeta(cursorKey) ?? "" }
         guard let relay = transport(for: base, identity: identity) else {
@@ -973,6 +984,15 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
             handleWipedRelay(base: base)
             lock.withLock { store.setMeta(epochKey, epoch) }
             return PullPage(changed: [], pulled: 0)
+        }
+        // A cursor this pass already moved past means the relay regressed or is
+        // cycling; following it would replay pages forever. Refuse the page
+        // before applying or recording anything, so the next pass resumes from
+        // the last forward step.
+        if result.nextCursor != after && visitedCursors.contains(result.nextCursor) {
+            throw SyncTransportFailure(
+                kind: "serverError",
+                message: "pull cursor returned to one already visited in this sync")
         }
         return lock.withLock {
             // The await above is a window in which restoreAppOwner/resetAppOwner
