@@ -791,6 +791,10 @@ export function createLifecycle(
       // SQLite rolls a failed import back, but secure storage is outside that
       // transaction. Compensate it so a late constraint/I/O failure cannot
       // leave the next launch pointing at a different owner than this database.
+      // A crash before this runs still can; credential-first is the safer side
+      // of that window. The reverse order would boot the previous owner over
+      // the imported rows, and with no push:/backfill: metadata its relay
+      // backfill would upload them under the wrong owner.
       try {
         if (previousRecoveryKey === null) {
           await deps.secureStorage.removeItem(mnemonicKey);
