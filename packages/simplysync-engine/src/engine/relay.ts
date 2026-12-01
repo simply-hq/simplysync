@@ -224,6 +224,10 @@ export function createRelaySync(
           { eventId: row.eventId, deviceId: state.deviceId },
           payload,
         );
+        // The owner changed during the await (re-key keeps rows, so the new
+        // owner's backfill reuses these event ids). An envelope sealed for the
+        // old owner must never fill one of its rows.
+        if (state.identity !== identity) return;
         store.sealOutboxEvent(row.eventId, JSON.stringify(envelope));
       } catch (caught) {
         state.setError({
