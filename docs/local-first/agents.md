@@ -231,7 +231,7 @@ row), `uuidToId` / `idToUuid` (external UUID keys round-trip).
 | --- | --- |
 | `db.selectFrom("t").selectAll()` | add `.where("isDeleted", "=", 0)` |
 | `engine.update("t", { id, isDeleted: 1 })` | `engine.delete("t", id)` |
-| a raw `DELETE FROM` | `engine.delete` / `engine.purgeRows` |
+| a raw `DELETE FROM` | `engine.delete` |
 | a loop of `insert` calls | `engine.batch([...])` — one transaction and sync |
 | `try { engine.insert(...) }` | check the returned `result.ok` |
 | `getQueryRows` during boot | `await engine.ready` first, or use `loadQuery` (it awaits) |

@@ -254,6 +254,23 @@ after transports are detached: without a durable cross-device deletion
 watermark, hard-deleting the tombstone could let a long-offline device
 resurrect the row.
 
+This is a design decision, not a missing feature: a row may only disappear
+because an authenticated event with a higher HLC says so. Any rule of the form
+"the event is absent, so drop the row" would let a relay that withholds events,
+a long-offline device, a re-seed after a relay wipe, or a restored backup
+resurrect or destroy data. The cost is bounded but permanent:
+
+- A tombstone carries the row's full last content (a delete merges the
+  existing row and sets `isDeleted = 1`), so deleted content stays in the local
+  database and, encrypted, on the relay.
+- On the relay a tombstone is one compacted envelope, roughly 0.6–1 KB for a
+  typical row (an estimate; wide rows cost more). That is on the order of 1 MB
+  per 1,000 deleted rows, against a default per-owner quota of 1 GiB on both
+  reference relays (`MAX_OWNER_BYTES`). Locally the tombstone keeps the row's
+  size.
+- Unreclaimed [blob](./sync.md#binary-blobs-images) chunks grow faster than
+  tombstones; nothing deletes them automatically.
+
 ### Querying data
 
 Build a query once with `createQuery` using the full [Kysely](https://kysely.dev)

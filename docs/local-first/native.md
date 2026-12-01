@@ -75,7 +75,7 @@ This is the state of `main`; "No" means the API does not exist in that engine.
 | Retain a payload's unknown columns and fill them after an upgrade | Yes | No: unknown columns are dropped | No: unknown columns are dropped |
 | Encrypted DB export/import in the engine | `exportDatabase` / `importDatabase` | No | No: `SnapshotCrypto` envelope only |
 | Encrypted blobs | Protocol primitives only (`encryptBlob`, `decryptBlob`); the app uploads and downloads chunks | No | No |
-| Local tombstone purge (database that never used a relay) | `purgeDeleted`, `purgeRows` | `purgeDeleted` | `purgeDeleted` |
+| Local tombstone purge (only in a database that never used a relay; tombstones are retained in a synced database on every engine) | `purgeDeleted`, `purgeRows` | `purgeDeleted` | `purgeDeleted` |
 | Relay stream-compaction queue (`_sync_purge`) | Yes (drains entries from older versions) | No | No |
 | Sync log, public pending-outbox count | `getSyncLog`, `getPendingOutboxCount` | No | No |
 | Deterministic ids | `createIdFromString`, `uuidToId` | No | No |

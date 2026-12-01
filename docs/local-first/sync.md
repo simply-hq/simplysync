@@ -267,9 +267,14 @@ Body: { "ownerId": string, "streamIds": string[] }
 - Idempotent — unknown or already-compacted `streamIds` are a no-op. Each id
   must match the sealed form (base64url, 22 chars) or the request is `400`;
   more than `MAX_STREAMS_PER_COMPACT` ids → `413`.
-- The engine calls this from its durable purge queue after `purgeDeleted()` /
-  `purgeRows()`, batching ids and retrying every relay that hasn't acked, so a
-  relay that was down still gets the purge on a later sync.
+- In a synced database the engine never calls this for new deletes:
+  `purgeDeleted()` and `purgeRows()` return `{ purged: 0 }` once relay history
+  exists, so nothing is enqueued. The TypeScript engine still drains its
+  durable purge queue (`_sync_purge`) on every sync, batching ids and retrying
+  every relay that hasn't acked, but the only entries are ones written before
+  that guard existed (or by a database that hard-purged before it ever used a
+  relay). The Swift and Kotlin engines never call this endpoint. Tombstones
+  stay on the relay by design; see Known limitations below.
 
 ### `POST /v1/owner/close` — retire a leaked recovery phrase
 
@@ -673,8 +678,19 @@ what the design guarantees; availability is what self-hosting is for.
 - Pull responses are gzip-compressed when the client accepts it (Go relay
   explicitly, Cloudflare at the edge); pushes are not compressed, and there is
   no batching backpressure beyond the push/pull caps.
+- Tombstones are retained by design in a synced database, locally and on the
+  relay (compaction keeps the newest event per row, which is the tombstone).
+  A row may only disappear because an authenticated event with a higher HLC
+  says so; a rule like "the event is absent, so drop the row" would let a
+  withholding relay, a long-offline device, a re-seed after a relay wipe, or a
+  restored backup resurrect or destroy data. A tombstone carries the row's
+  full last content, so deleted content stays in the local database and,
+  encrypted, on the relay. Estimated cost: roughly 0.6–1 KB per tombstone on
+  the relay, on the order of 1 MB per 1,000 deleted rows, against a default
+  per-owner quota of 1 GiB.
 - Blob chunks are never auto-deleted: reclaiming bytes from a soft-deleted
-  manifest needs an offline relay GC pass. Out of scope for v1.
+  manifest needs an offline relay GC pass. Out of scope for v1. Unreclaimed
+  chunks are a larger source of growth than tombstones.
 - Relay auth is a bearer capability; rotating the write key in place is not
   implemented. A leaked phrase is handled by moving to a new owner:
   `rekeyAppOwner()` in the TypeScript engine (the Swift and Kotlin ports do not
