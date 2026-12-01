@@ -57,6 +57,32 @@ DX. The reactive layer is idiomatic per platform — SwiftUI `LiveQuery`
 (`ObservableObject`) in Swift, a `StateFlow` in Kotlin — over the same SQLite store
 and sync loop.
 
+### Feature support by engine
+
+The wire format is shared; the engine features above it are not all ported.
+This is the state of `main`; "No" means the API does not exist in that engine.
+
+| Feature | TypeScript | Swift | Kotlin |
+| --- | --- | --- | --- |
+| Mint / accept a BIP39 phrase | 12 words / 12–24 | 12 words / 12–24 | 12 words / 12–24 |
+| Queries | Typed Kysely builder | Raw SQL | Raw SQL |
+| Reactive queries | React hooks (`useQuery`, `useQueries`) | `LiveQuery` (SwiftUI) | `StateFlow` |
+| Several relays, per-relay status (`getRelayStatuses`) | Yes | Yes | Yes |
+| Rebuilt-relay detection (pull `404`, `epoch`) and re-seed | Yes | Yes | Yes |
+| Forward pulled events to the other relays | Yes | No | No |
+| Long-poll a relay that advertises `x-simplysync-max-wait` | Yes (`longPoll`, default on) | No: polls every `syncIntervalMs` | No: polls every `syncIntervalMs` |
+| Non-relay transport | No | `CloudKitTransport` ([iCloud](./icloud.md)) | No |
+| Retain a payload's unknown columns and fill them after an upgrade | Yes | No: unknown columns are dropped | No: unknown columns are dropped |
+| Encrypted DB export/import in the engine | `exportDatabase` / `importDatabase` | No | No: `SnapshotCrypto` envelope only |
+| Encrypted blobs | Protocol primitives only (`encryptBlob`, `decryptBlob`); the app uploads and downloads chunks | No | No |
+| Local tombstone purge (database that never used a relay) | `purgeDeleted`, `purgeRows` | `purgeDeleted` | `purgeDeleted` |
+| Relay stream-compaction queue (`_sync_purge`) | Yes (drains entries from older versions) | No | No |
+| Sync log, public pending-outbox count | `getSyncLog`, `getPendingOutboxCount` | No | No |
+| Deterministic ids | `createIdFromString`, `uuidToId` | No | No |
+| `close()` for short-lived processes | Yes | No | Yes |
+| Encrypted local database at rest | Expo SQLCipher (opt-in); browser IndexedDB snapshot (default on); Node: no | No | No |
+| Legacy Evolu mnemonic profile | No | No | `EVOLU_LEGACY_V1` |
+
 ## The Swift package — `SimplySync`
 
 `Sources/SimplySync/Kit/` is a clean-room Swift port of `@simplysync/protocol` built on **Foundation
@@ -121,7 +147,7 @@ them converge. Full run/verify steps are in the
 [Swift README](../../apps/todolist/swift/README.md).
 
 **Not ported:** binary blobs and the encrypted DB export/import (snapshot)
-format. Conflict resolution is row-level last-writer-wins by
+format; see [feature support by engine](#feature-support-by-engine). Conflict resolution is row-level last-writer-wins by
 HLC; delete is a soft delete (`isDeleted`).
 
 ## The Kotlin / JVM port

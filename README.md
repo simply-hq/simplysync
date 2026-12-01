@@ -163,6 +163,27 @@ core engine.
 Your schema, interface, React components, and relay configuration remain
 app-specific and can evolve independently.
 
+#### What each engine supports
+
+All three engines speak the same wire format, use the same identity and
+row-level last-write-wins rules, and sync through either relay. They are not at
+feature parity above that:
+
+| Feature | TypeScript | Swift | Kotlin |
+| --- | --- | --- | --- |
+| Local SQLite, typed mutations, reactive queries | Yes | Yes | Yes |
+| Several relays, per-relay status, rebuilt-relay re-seed | Yes | Yes | Yes |
+| Long-poll (another device's change within a round trip) | Yes | No (polls) | No (polls) |
+| Forward events between relays | Yes | No | No |
+| iCloud (CloudKit) transport | No | Yes | No |
+| Keep unknown columns across an app upgrade | Yes | No | No |
+| Encrypted database export/import | Yes | No | Crypto only |
+| Encrypted blobs | Low-level primitives | No | No |
+| Sync log, deterministic ids | Yes | No | No |
+
+The [native client guide](docs/local-first/native.md#feature-support-by-engine)
+has the detailed table.
+
 ### Relay
 
 A relay is needed only for syncing between devices. The source-owned deployment
