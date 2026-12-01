@@ -237,6 +237,9 @@ limitations, and source files to audit.
 
 Run `bun run docs:dev` to view the documentation site and browser demo locally.
 
+There are no tagged releases yet. [CHANGELOG.md](CHANGELOG.md) records what
+changed for adopters, including behaviour changes.
+
 ### Using an AI agent
 
 Point the agent at [`docs/local-first/agents.md`](docs/local-first/agents.md) —
