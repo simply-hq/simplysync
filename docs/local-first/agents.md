@@ -199,6 +199,8 @@ Modern browsers, Node 20+, and Bun have them; React Native does not by default.
 `getQueryRows(q)` (sync snapshot), `subscribeQuery(q)`.
 
 **Identity** — `appOwner`, `restoreAppOwner(key, {force?})`, `resetAppOwner({force?})`,
+`rekeyAppOwner({recoveryKey?, closeOldOwner?})` (leaked phrase: keep rows, move
+to a new owner, close the old), `closePreviousAppOwner()`,
 `exportDatabase({passphrase?})`,
 `importDatabase(file, {recoveryKey|passphrase})`.
 

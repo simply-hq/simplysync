@@ -284,15 +284,15 @@ Body: { "ownerId": string }
 - Idempotent: closing a closed owner returns `200` with zero counts. Unknown
   owner → `404`, and close never creates one.
 - It cannot un-leak anything. Whoever holds the phrase may already have pulled
-  and decrypted the log. Close is the last step of a re-key: create a new
-  phrase, re-encrypt local data under it, push to the new owner, then close
-  the old one. Each device keeps the full dataset locally, so closing first is
-  also safe when speed matters more.
+  and decrypted the log. Close is the last step of a re-key, which the
+  TypeScript engine runs as one call, `engine.rekeyAppOwner()` — see
+  […my recovery phrase leaks?](#my-recovery-phrase-leaks).
 - Anyone holding the token can call it, the attacker included. That costs the
   user a re-key, never data.
 - The engine treats a `410` as a terminal `badRequest` failure carrying
   `status: 410`; it does not re-upload the way it does after a wiped relay.
-  Apps should prompt for the new phrase.
+  Apps should prompt for the new phrase. Some relays predate this endpoint and
+  answer `404`, which looks like an unknown owner.
 
 ### `PUT` / `GET` / `HEAD /v1/blobs/:hash` — blob chunks
 
@@ -558,6 +558,73 @@ device keeps the phrase in platform secure storage and can display it again
 (in the TodoList clients, **⋯ → Show recovery key**). Losing the phrase *and*
 every device is the one unrecoverable case.
 
+### …my recovery phrase leaks?
+
+Move the data to a new phrase and close the old owner. On one device, after it
+has synced:
+
+```ts
+const { owner, closed } = await engine.rekeyAppOwner();
+// owner.recoveryKey is the new phrase — show it; it is now the only credential.
+// closed: one { url, outcome } per relay: "closed" | "notFound" | "pending" | "failed"
+```
+
+`rekeyAppOwner` keeps every local row and tombstone, adopts a new identity
+(minted, or `{ recoveryKey }`), and forgets the old owner's delivery state —
+outbox, per-relay acknowledgements, and every relay's `cursor:`, `push:`,
+`backfill:` and `epoch:` keys. With the `backfill:` markers gone, the next pass
+re-seeds every configured relay through the same backfill a
+[wiped relay](#the-relays-data-is-reset-or-lost) gets: one upsert per current
+row, under the new owner. Unsent edits are rows, so they travel with it.
+Events this build kept opaque (tables or columns from a newer app version)
+cannot be rebuilt from rows, so they are queued as-is.
+
+Then, unless `{ closeOldOwner: false }`, it closes the old owner
+(`POST /v1/owner/close`) on each relay that has accepted the new owner's copy —
+its backfill ran and nothing is left to send it. A relay that is unreachable or
+still uploading is reported `pending` and keeps the old owner's data. The old
+credential stays in secure storage (`<name>:retiringOwner`) until every
+configured relay answers `closed` (a `410` counts) or `notFound`; the app
+retries with `engine.closePreviousAppOwner()`, and boot retries on its own when
+transports are configured and `autoSync` is on. A pending close never blocks
+the local switch, and nothing is deleted on a relay that lacks the new copy.
+
+**Other devices** still hold the old phrase. Once the old owner is closed they
+get the terminal `410` error; restore the new phrase there with
+`restoreAppOwner`. Restore replaces local data, so let every other device sync
+*before* re-keying: an edit a device makes after the close can only reach the
+new owner if that device keeps its rows, which `rekeyAppOwner({ recoveryKey:
+newPhrase })` does (it re-seeds under the same new owner; LWW settles the
+overlap).
+
+**Crash safety.** Secure storage and SQLite cannot share a transaction, so the
+writes are ordered so that every stopping point boots into a consistent state:
+
+| Stops after | Next boot |
+| --- | --- |
+| Validation only | Nothing changed. |
+| Old credential saved as `retiringOwner` | Old owner, data and delivery state intact. The retiring credential names the current owner, so it is dropped, never closed. |
+| Delivery state reset (rows kept) | Old owner. Every relay is re-seeded under it, which the relays dedupe by event id. The re-key did not happen; the new phrase was never shown. |
+| New credential saved | New owner on an already-reset database: the backfill re-seeds the new owner, then the pending close runs per relay. |
+| Re-seed or close partly done | The same: re-seed continues, close retries until every relay has answered. |
+| All closed, credential not yet forgotten | The close is repeated (idempotent, `200` with zero counts or `410`) and the credential removed. |
+
+While the two writes are apart the engine has no identity, so no sync pass can
+seal, push, or record delivery; the reset runs again in the same turn as the
+switch to drop anything a pass already in flight wrote.
+
+**What re-keying cannot do.** Anyone who already pulled the old log keeps it
+and the old phrase decrypts it forever — close deletes only the relays' copies.
+Blob chunks are AEAD-bound to the old `ownerId` and stored under it, and the
+engine does not manage them, so close deletes them with no copy under the new
+owner. An app that stores blobs mints the phrase first (`createMnemonic()`),
+re-uploads each blob under `deriveIdentity(phrase)` and updates its manifest
+row, then calls `rekeyAppOwner({ recoveryKey: phrase })`. With
+`closeOldOwner: false` the engine forgets the old credential and never closes
+that owner. Events still quarantined for a future clock (at most five minutes)
+are not carried; let the device catch up first. A relay not configured at
+re-key time is re-seeded when it is added but never closed by the engine.
+
 ### …I lose every device, but the relay is intact?
 
 Nothing is lost — that's [Restore on a new device](#restore-on-a-new-device).
@@ -604,5 +671,8 @@ what the design guarantees; availability is what self-hosting is for.
 - Blob chunks are never auto-deleted: reclaiming bytes from a soft-deleted
   manifest needs an offline relay GC pass. Out of scope for v1.
 - Relay auth is a bearer capability; rotating the write key in place is not
-  implemented. A leaked phrase is handled by moving to a new phrase and closing
-  the old owner (`POST /v1/owner/close`).
+  implemented. A leaked phrase is handled by moving to a new owner:
+  `rekeyAppOwner()` in the TypeScript engine (the Swift and Kotlin ports do not
+  have it yet). It re-seeds current rows, not history, cannot reach data
+  already pulled with the old phrase, and leaves blobs to the app
+  ([details](#my-recovery-phrase-leaks)).
