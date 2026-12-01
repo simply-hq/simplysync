@@ -5,6 +5,14 @@ set -eu
 preset=${1:-react-native}
 SOURCE_ROOT=$(git rev-parse --show-toplevel)
 SOURCE_REVISION=$(git -C "$SOURCE_ROOT" rev-parse HEAD)
+
+# This check clones from the local repository over file://. A shallow source
+# makes Git fetch every object in its own subprocess, so fail fast instead of
+# spending minutes per clone.
+if [ "$(git -C "$SOURCE_ROOT" rev-parse --is-shallow-repository)" = true ]; then
+    printf '%s\n' "This check needs full history; run: git fetch --unshallow" >&2
+    exit 2
+fi
 CHECK_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/simplysync-clone-check.XXXXXX")
 
 cleanup() {

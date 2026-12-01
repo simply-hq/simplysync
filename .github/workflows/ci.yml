@@ -65,7 +65,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
+      # The clone checks below clone from this checkout over file://. From a
+      # shallow checkout Git fetches every object in its own subprocess, which
+      # turned each clone into minutes and starved whatever ran next.
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v7
         with:
           node-version: "24"
@@ -97,7 +102,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      # The clone checks below clone from this checkout over file://. From a
+      # shallow checkout Git fetches every object in its own subprocess, which
+      # turned each clone into minutes and starved whatever ran next.
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: actions/setup-go@v6
         with:
           go-version-file: apps/relay-go/go.mod
@@ -109,7 +119,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      # The clone checks below clone from this checkout over file://. From a
+      # shallow checkout Git fetches every object in its own subprocess, which
+      # turned each clone into minutes and starved whatever ran next.
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -122,7 +137,12 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 15
     steps:
+      # The clone checks below clone from this checkout over file://. From a
+      # shallow checkout Git fetches every object in its own subprocess, which
+      # turned each clone into minutes and starved whatever ran next.
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       # Swift is the one port whose conformance harness is not a package test,
       # so `swift test` never reaches it and until this step it ran nowhere but
       # a hand-typed command in the docs. It asserts the shared corpus:
