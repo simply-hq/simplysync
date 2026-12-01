@@ -456,8 +456,13 @@ proves ownership, so no relay is consulted. An import that fails leaves the loca
 data and the stored recovery credential as they were. The credential lives in
 secure storage, outside the SQLite transaction, so a crash in the middle of the
 replacement can still leave the next launch on the backup's owner over the
-previous data; running the import again completes it. Outbox state and blob bytes are not
-included, so pause writes and sync for a self-consistent export.
+previous data; running the import again completes it.
+
+The export reads every table and the sync cursors in one SQLite read
+transaction, so it describes a single committed version even while sync runs;
+changes made after it are not in the file. Outbox state and blob bytes are not
+included: the importing device re-seeds its relays from the rows it holds, and
+restored blob manifests still need their original encrypted chunk store.
 
 ## Syncing with a relay
 
