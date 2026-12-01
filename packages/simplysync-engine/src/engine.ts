@@ -278,6 +278,14 @@ export const createSync =
       resetAppOwner(options?: { force?: boolean }) {
         return lifecycle.resetAppOwner(options, instance.reloadApp);
       },
+      async rekeyAppOwner(options) {
+        await ready;
+        return lifecycle.rekeyAppOwner(options);
+      },
+      async closePreviousAppOwner() {
+        await ready;
+        return lifecycle.closePreviousAppOwner();
+      },
       async exportDatabase(options) {
         await ready;
         return lifecycle.exportDatabase(options);
