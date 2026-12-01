@@ -80,7 +80,7 @@ ciphertext-only relay.
   [Self-hosting](./self-hosting.md).
 - **No accounts to phish** — identity derives from one secret (a recovery key or a BIP39 phrase).
 - **A real database** — typed schema, [Kysely](https://kysely.dev) queries (joins, filters, ordering), and a reactive `useQuery` for React.
-- **Scales past memory** — keyset-paginated, resumable sync; images sync as tiny manifests with lazily fetched encrypted chunks.
+- **Scales past memory** — keyset-paginated, resumable sync; the TypeScript protocol has encrypted blob primitives so images can travel as tiny manifests with lazily fetched encrypted chunks (the app wires the chunk upload/download; Swift and Kotlin have no blob support yet).
 
 ## Good to know
 
@@ -151,8 +151,8 @@ We built our own because we wanted a few specific things:
   that you run yourself — a Go binary on any server, or Workers + D1/R2 in your
   Cloudflare account. (Evolu syncs over
   WebSocket; also self-hostable, just more to reimplement.)
-- **First-class encrypted binary blobs** — lazy, content-addressed, chunked — for
-  image-heavy apps.
+- **Encrypted binary blobs in the protocol** — lazy, content-addressed, chunked —
+  for image-heavy apps (TypeScript primitives today; the app drives the transfer).
 
 The trade-off we accepted: **row-level last-writer-wins** instead of Evolu's finer
 **cell-level** merge. If two devices must edit *different fields* of the same row

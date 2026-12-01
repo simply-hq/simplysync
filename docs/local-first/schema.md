@@ -29,7 +29,8 @@ none to run.
 ## When an older app meets newer data
 
 Every event a device pulls passes one admission check before it may touch a row
-(`engine/admission.ts`, shared by the TypeScript, Swift, and Kotlin engines). An
+(`engine/admission.ts` in TypeScript; the Swift and Kotlin engines reach the
+same verdicts inline). An
 event that decrypts and authenticates is the owner's own data, so the engine
 discards it only when it is structurally broken — not a payload at all, or
 stamped with an HLC that can't be ordered. Anything a later moment could resolve
@@ -39,8 +40,8 @@ is **held** instead:
 | --- | --- |
 | declares a higher `schemaVersion` than this build | Holds it unapplied. It never reads a newer meaning through older code. |
 | targets a table this build doesn't have | Holds it until an upgrade adds the table. |
-| has a value this build's column type rejects | Holds it, and records `applyFailed` in the sync log. |
-| carries a column this build doesn't have | Applies the row and drops just that column. |
+| has a value this build's column type rejects | Holds it. The TypeScript engine also records `applyFailed` in its sync log. |
+| carries a column this build doesn't have | Applies the row without that column. The TypeScript engine also retains the payload and fills the column in after an upgrade adds it, unless a newer local version superseded the row; Swift and Kotlin drop the value. |
 | is stamped more than five minutes in the future | Holds it until the wall clock catches up — see [Sync & the relay](./sync.md). |
 
 Held events live in the local `_sync_deferred` table and are retried every time
@@ -125,7 +126,7 @@ const body = row.body ?? row.notes;
 ## Changing a column type
 
 A value that fails the receiving build's column type is held, not applied, and
-recorded as `applyFailed` in the sync log (`getSyncLog()`). Change `amount` from
+recorded as `applyFailed` in the TypeScript engine's sync log (`getSyncLog()`). Change `amount` from
 `FiniteNumber` to `NonEmptyString`, and every edit from an older app is held on
 newer devices for good. Add a new column with the new type instead, and read both
 as above.

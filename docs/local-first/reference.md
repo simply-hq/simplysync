@@ -76,6 +76,6 @@ Relays, sync status, and diagnostics.
 | `MutationResult` | `{ ok: true, value: { id } } \| { ok: false, error: { message } }` |
 | `AppOwner` | `{ id, recoveryKey, mnemonic?, writeKey }` |
 | `Transport` | `{ url }` |
-| `SyncEngineConfig` | `{ name, transports?, externalAppOwner?, syncIntervalMs?, autoSync?, indexes?, requestTimeoutMs? }` |
-| `SyncState` | `Initial \| IsSyncing \| IsSynced{lastSyncedAt} \| IsNotSynced{error?,status?,terminal?}` |
+| `SyncEngineConfig` | `{ name, schemaVersion?, transports?, externalAppOwner?, syncIntervalMs?, longPoll?, autoSync?, indexes?, maxEventBytes?, requestTimeoutMs? }` |
+| `SyncState` | `Initial \| IsSyncing \| IsSynced{lastSyncedAt} \| IsNotSynced{error?,kind?,status?,terminal?}` |
 | `Query<R>` | `{ sql, parameters, Row }` (the `Row` field is a phantom type carrier) |

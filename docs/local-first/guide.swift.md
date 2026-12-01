@@ -111,8 +111,9 @@ declares support.
 What's safe to change after release — adding columns, renaming, removing,
 changing a type — is covered in [Schema evolution](./schema.md).
 
-On first run the engine mints a new owner (a fresh `sf1_` recovery key, stored via
-`secureStorage`). On later runs it loads the existing one.
+On first run the engine mints a new owner (a fresh 12-word recovery phrase,
+stored via `secureStorage`). On later runs it loads the existing one — including
+an `sf1_` key, which still derives.
 
 ### Platform drivers
 
@@ -253,9 +254,9 @@ A user's whole account derives from one secret. The engine manages it through
 ```swift
 let owner = await engine.appOwner        // AppOwner? (or engine.currentOwner, sync)
 owner?.id          // public owner id used for relay routing
-owner?.recoveryKey // the secret to back up — an sf1_ key or a 24-word phrase
+owner?.recoveryKey // the secret to back up — a BIP39 phrase (12 words when minted) or an sf1_ key
 owner?.writeKey    // bearer token presented to the relay (a capability)
-owner?.mnemonic    // the 24-word phrase, if the owner was derived from one
+owner?.mnemonic    // the phrase, if the owner was derived from one
 
 // UX: reveal the phrase on demand instead of gating onboarding on it. Simply
 // Finance for iOS keeps "Show Recovery Phrase" in Settings behind Face ID or
@@ -279,8 +280,8 @@ try await engine.restoreAppOwner(recoveryKey)
 // has data, so a wrong key or an unreachable relay can't destroy what's here.
 //
 // UX, modelled on the Simply Finance iOS app's Restore screen:
-// - Keep Restore disabled until the input looks complete (12 or 24 words, or an
-//   sf1_ key), and trim it before passing it in.
+// - Keep Restore disabled until the input looks complete (12, 15, 18, 21, or 24
+//   words, or an sf1_ key), and trim it before passing it in.
 // - When NWPathMonitor reports no network, say so up front and offer a backup
 //   file instead, rather than letting the user wait for a timeout.
 // - Set an `isRestoring` flag that turns the button into a ProgressView and

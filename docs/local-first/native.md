@@ -87,7 +87,7 @@ has the complete dependency and engine setup.
 | `CloudKitTransport.swift` | The log in the user's iCloud instead of a relay; Apple platforms only. See [iCloud sync](./icloud.md). |
 
 ```swift
-// Derive once from a recovery key or a 24-word phrase (auto-detected).
+// Derive once from a recovery key or a BIP39 phrase (auto-detected).
 let identity = try IdentityDeriver.derive(from: recoveryKeyOrPhrase)
 let clock = HLCClock(deviceId: deviceId)
 let relay = RelayClient(baseURL: url, ownerId: identity.ownerId, relayAuth: identity.relayAuth)
@@ -120,8 +120,8 @@ key into a second simulator, the TodoList web client, or the Expo app to watch
 them converge. Full run/verify steps are in the
 [Swift README](../../apps/todolist/swift/README.md).
 
-**Not ported (by design):** binary blobs and the encrypted DB export/import
-(snapshot) format. Conflict resolution is row-level last-writer-wins by
+**Not ported:** binary blobs and the encrypted DB export/import (snapshot)
+format. Conflict resolution is row-level last-writer-wins by
 HLC; delete is a soft delete (`isDeleted`).
 
 ## The Kotlin / JVM port
@@ -151,7 +151,7 @@ shows the exact source dependency.
 | `SnapshotCrypto.kt` | Encrypted DB-snapshot envelope (recovery-phrase **and** passphrase keyings). |
 
 ```kotlin
-val identity = IdentityDeriver.derive(recoveryPhraseOrKey)   // 24-word BIP39 or sf1_ key
+val identity = IdentityDeriver.derive(recoveryPhraseOrKey)   // BIP39 phrase or sf1_ key
 val clock = HlcClock(deviceId)
 val relay = RelayClient(baseUrl, identity.ownerId, identity.relayAuth)
 
@@ -174,10 +174,12 @@ tests; an Android app injects its own `android.database`-backed driver. Treat th
 protocol core as pinned: **update it wholesale, don't fork it**, or clients stop
 being able to sync with each other.
 
-**Extra over Swift:** `SnapshotCrypto` ports the encrypted DB-snapshot format for
-relay-free device switches — AES-256-GCM keyed either by the recovery phrase
+**Extra over Swift:** `SnapshotCrypto` ports the encrypted DB-snapshot envelope
+for relay-free device switches — AES-256-GCM keyed either by the recovery phrase
 (`deriveBackupKeyBytes`, SLIP-21 `["SimplySync","BackupKey"]`) or by a passphrase
-(PBKDF2-HMAC-SHA256, default 600k iterations). **Not ported:** binary blobs.
+(PBKDF2-HMAC-SHA256, default 600k iterations). It is crypto only: the engine has
+no `exportDatabase` / `importDatabase`, so the app serializes and restores the
+rows itself. **Not ported:** binary blobs.
 
 ## Identity derivation & the interop boundary
 
@@ -187,7 +189,7 @@ and they interoperate differently:
 | Secret | Scheme | TypeScript | Swift | Kotlin |
 | --- | --- | --- | --- | --- |
 | `sf1_` recovery key | HKDF-SHA256, labels `owner-id` · `data-key` · `relay-auth` · `stream-key` | ✓ | ✓ | ✓ |
-| 24-word BIP39 phrase | SLIP-21 path prefix | `SimplySync` | `SimplySync` | `SimplySync` (default) · `Evolu` (legacy profile) |
+| BIP39 phrase (12–24 words; engines mint 12) | SLIP-21 path prefix | `SimplySync` | `SimplySync` | `SimplySync` (default) · `Evolu` (legacy profile) |
 
 - **`sf1_` recovery keys interoperate everywhere.** All three derive `ownerId` /
   `dataKey` / `relayAuth` / `streamKey` with byte-identical HKDF labels, so a key
@@ -220,13 +222,13 @@ against the [protocol source](../../packages/simplysync-protocol).
 | --- | --- | --- | --- |
 | Derive identity | `deriveIdentity(secret)` | `IdentityDeriver.derive(from:)` | `IdentityDeriver.derive(...)` |
 | New recovery key | `createRecoveryKey()` | `IdentityDeriver.createRecoveryKey()` | `IdentityDeriver.createRecoveryKey()` |
-| New mnemonic | `createMnemonic()` | — | `Bip39.generate()` |
+| New mnemonic (12 words) | `createMnemonic()` | `BIP39.createMnemonic()` | `Bip39.generate()` |
 | Encrypt event | `encryptPayload(...)` | `Envelope.encrypt(identity:…)` | `Envelope.encrypt(identity, …)` |
 | Decrypt event | `decryptEnvelope(...)` | `Envelope.decrypt(identity:envelope:)` | `Envelope.decrypt(identity, envelope)` |
 | HLC make / compare | `createHlc` / `compareHlc` | `HLC.make` / `HLC.compare` | `Hlc.make` / `Hlc.compare` |
 | Monotonic clock | engine-internal | `HLCClock.next()` | `HlcClock.next()` |
 | Push / pull | engine sync loop | `RelayClient.push` / `.pull` | `RelayClient.push` / `.pull` |
-| Encrypted DB snapshot | `snapshot-crypto.ts` | — (not ported) | `SnapshotCrypto` |
+| Encrypted DB snapshot | `snapshot-crypto.ts` + `engine.exportDatabase` / `importDatabase` | — (not ported) | `SnapshotCrypto` (envelope only; no engine export/import) |
 | Define a schema | `{ table: { col: Type } }` | `Schema([...])` | `Schema(mapOf(...))` |
 | Create the engine | `createSync(deps)(schema, cfg)` | `createSync(deps)(schema, cfg)` | `createSync(deps)(schema, cfg)` |
 | Declare payload compatibility | `cfg.schemaVersion` | `cfg.schemaVersion` | `cfg.schemaVersion` |

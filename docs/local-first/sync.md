@@ -66,7 +66,9 @@ device's change lands within a round trip. A local write or an explicit
 `sync()` cuts the wait short. Against a relay that advertises nothing, a change
 made on another device shows up on the next poll, write, or focus — set a
 shorter interval if the app needs faster cross-device updates there.
-`longPoll: false` turns the held-open pull off. After a *terminal* failure (400/401/403/413) it backs the
+`longPoll: false` turns the held-open pull off. (Long-polling is TypeScript
+engine only; the Swift and Kotlin engines poll every `syncIntervalMs`, also
+60 s by default.) After a *terminal* failure (400/401/403/413) it backs the
 poller off to 5 minutes so it doesn't hammer a relay that's rejecting the batch —
 while still retrying immediately on focus/online/write. A `429` also uses the
 five-minute backoff but remains nonterminal; network and 5xx failures retry at
@@ -124,7 +126,7 @@ streamKey =           HKDF-Expand(PRK, "stream-key",  32)
 **Mnemonic → SLIP-21** with SimplySync's fixed labels:
 
 ```
-entropy   = mnemonicToEntropy(mnemonic)                    // 32 bytes
+entropy   = mnemonicToEntropy(mnemonic)                    // 16–32 bytes (12–24 words)
 node0     = HMAC-SHA512("Symmetric key seed", entropy)     // SLIP-21 master
 node(lbl) = HMAC-SHA512(parent[0:32], 0x00 || lbl)         // per path element
 slip21(p) = node(...p)[32:64]
@@ -469,9 +471,10 @@ in [SECURITY.md](../../SECURITY.md).
 
 - **Versioning:** `SyncEnvelope.version` and `SyncPayload.schemaVersion` default
   to `1`. Additive tables/columns stay on version 1. A build that meets a column it
-  does not know applies the row without it and retains the payload; the boot
-  sweep after the upgrade that adds the column fills it in (a strictly newer
-  local version of the row supersedes the retained values instead). If payload meaning changes,
+  does not know applies the row without it; the TypeScript engine also retains
+  the payload, and the boot sweep after the upgrade that adds the column fills
+  it in (a strictly newer local version of the row supersedes the retained
+  values instead). The Swift and Kotlin engines drop the unknown value. If payload meaning changes,
   bump the engine config's `schemaVersion`; older clients durably defer the
   opaque payload, and an upgraded client replays it after declaring support.
   Bump and branch rather than mutating meaning in place — old envelopes live
@@ -667,7 +670,9 @@ what the design guarantees; availability is what self-hosting is for.
 
 - Row-level LWW only; no field-level merge or richer CRDTs.
 - Single owner per client; no sharing/multi-owner yet.
-- No transport compression or batching backpressure beyond the push/pull caps.
+- Pull responses are gzip-compressed when the client accepts it (Go relay
+  explicitly, Cloudflare at the edge); pushes are not compressed, and there is
+  no batching backpressure beyond the push/pull caps.
 - Blob chunks are never auto-deleted: reclaiming bytes from a soft-deleted
   manifest needs an offline relay GC pass. Out of scope for v1.
 - Relay auth is a bearer capability; rotating the write key in place is not

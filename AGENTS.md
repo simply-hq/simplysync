@@ -17,7 +17,7 @@ Kotlin, and Swift — and all four must stay wire-compatible.
 | Purpose | Command | Notes |
 | --- | --- | --- |
 | Install | `bun install` | Bun `1.3.9`-pinned by the root `packageManager` field; workspace monorepo, turbo-orchestrated |
-| Test | `bun run test` | `turbo run test`: protocol + engine + Go relay conformance + TodoList web/CLI suites |
+| Test | `bun run test` | `turbo run test`: protocol, engine, client-binding (browser/React/React Native/Node), relay conformance (Go; Cloudflare too when `wrangler` is available, required with `RELAY_REQUIRE_CLOUDFLARE=1`), Cloudflare relay unit, and TodoList web/CLI suites. The TodoList e2e entry is skipped unless `SIMPLYSYNC_TODO_E2E=1` |
 | Typecheck | `bun run typecheck` | `tsc --noEmit` across all TypeScript workspaces |
 | Kotlin tests | `bun run kotlin:test` | Gradle JUnit suite, pure JVM, no Android SDK needed |
 | Swift package | `bun run swift:test` | Builds the root SwiftPM library product and tests its public API; macOS required |
@@ -32,8 +32,10 @@ Kotlin, and Swift — and all four must stay wire-compatible.
 | Dev: native todo | `bun run todo:expo` | Expo TodoList: expo-sqlite + expo-secure-store |
 | Dev: docs site | `bun run docs:dev` | static docs site + TodoList web client |
 
-CI lives in `.github/workflows/ci.yml`: Bun typecheck+tests, the Go relay, the
-Kotlin port, and the local TodoList cross-platform sync e2e
+CI lives in `.github/workflows/ci.yml`: Bun typecheck+tests (plus the vector,
+docs-link, and docs-entrypoint checks), selective-clone cold starts, the Go
+relay, the Kotlin port, the Swift package, and the local TodoList
+cross-platform sync e2e
 (`todo-e2e-linux` per-PR on Linux; `todo-e2e-cross` on macOS,
 main+nightly only). The e2e harness builds the TodoList web, Swift, and Kotlin
 clients directly from this repository and does not require private app repos.
@@ -43,10 +45,11 @@ clients directly from this repository and does not require private app repos.
 - `packages/simplysync-protocol` — protocol core: identity, key derivation, AES-GCM envelopes, HLC, encoding. Pinned.
 - `packages/simplysync-engine` — schema + Kysely query layer + sync engine (where payloads get encrypted/decrypted). `engine/admission.ts` is the single ladder deciding what happens to an arriving event — apply, defer, or reject — shared by the relay pull and the deferred replay; change it there, not per path.
 - `packages/simplysync-react` — React hooks for binding the engine into a UI.
+- `packages/simplysync-browser` — browser adapters: sql.js driver with an encrypted IndexedDB snapshot store, encrypted recovery-secret storage, and the single-writer tab lock.
 - `packages/simplysync-react-native` — React Native bindings plus Expo SQLite, SecureStore, SQLCipher, and lifecycle adapters.
 - `packages/simplysync-node` — `node:sqlite` lifecycle adapters for Node, Raycast, and CLI clients.
 - `apps/relay-go` — canonical self-hostable relay: Go + SQLite, stores only ciphertext.
-- `apps/relay-conformance` — black-box HTTP contract tests for the canonical Go relay.
+- `apps/relay-conformance` — black-box HTTP contract tests run against both the Go and the Cloudflare relay.
 - `apps/relay-cloudflare` — serverless relay on Cloudflare Workers + D1 + R2.
 - `apps/todolist` — the only product example, grouping the CLI, browser,
   React Native/Expo, SwiftUI, and Kotlin clients around one schema and owner.
@@ -62,10 +65,10 @@ clients directly from this repository and does not require private app repos.
 ## Frozen invariants — do not casually touch these
 
 1. `DERIVATION_SALT = "sbt-local-first-v1"` (`packages/simplysync-protocol/src/crypto.ts:7`) is a wire-protocol constant. Renaming or changing it remaps every existing user's recovery phrase to a different identity and key set — effectively a permanent lockout from their own data.
-2. The protocol core is **pinned** (`README.md`, "What's in the box": "Treat as pinned — update wholesale, don't fork."). Any change to the HLC format, envelope format, canonical JSON, or key derivation must be mirrored across the Kotlin port (`apps/todolist/kotlin`), the Swift port (`Sources/SimplySync`), and relay implementations (`apps/relay-go`, `apps/relay-cloudflare`) — otherwise clients stop being able to sync with each other.
+2. The protocol core is **pinned** (`README.md`, "What's in this repository" → "Core engine": "Update or port it as a whole rather than creating a different wire format for one app."). Any change to the HLC format, envelope format, canonical JSON, or key derivation must be mirrored across the Kotlin port (`apps/todolist/kotlin`), the Swift port (`Sources/SimplySync`), and relay implementations (`apps/relay-go`, `apps/relay-cloudflare`) — otherwise clients stop being able to sync with each other.
 3. The Simply Finance app ports are app-owned copies, not symlinks. After changing protocol/engine/native-port code, run `bun run app-port:check` from this repo. If it fails, run `bun run sync:diff` to see what actually diverged — the check only knows a tree's hash moved, not which file or in which direction. Then review and port the change into `../ios-simplyfinance` and `../android-simplyfinance`, and only once the ports agree, refresh the checked-in baseline with `bun run app-port:update`. Refreshing first is how an unported change gets waved through. Note the check hashes whole trees, so a pure TypeScript restructuring with no behaviour change also trips it: engine *internal* structure is explicitly not required to match across ports (see `docs/simplysync-system/matrix.md`), only wire behaviour is.
-4. Conflict resolution is **last-write-wins by HLC**, not CRDT merging — `compareHlc` is the sole tiebreaker (`packages/simplysync-engine/src/engine/relay.ts:160`).
-5. Deletes are **soft tombstones** that must replicate (`packages/simplysync-engine/src/engine/mutations-lifecycle.ts:114-118`); a hard delete resurrects rows from peers on the next pull.
+4. Conflict resolution is **last-write-wins by HLC**, not CRDT merging — `compareHlc` is the sole tiebreaker (`applyLwwRow` in `packages/simplysync-engine/src/engine/store.ts:1052`).
+5. Deletes are **soft tombstones** that must replicate (`packages/simplysync-engine/src/engine/mutations-lifecycle.ts:126-130`); a hard delete resurrects rows from peers on the next pull.
 6. Relays must stay **ciphertext-only** — never add a field that exposes payload contents. See `SECURITY.md` for the threat model and the exact source files that enforce it.
 
 ## Gotchas that cost real debugging time

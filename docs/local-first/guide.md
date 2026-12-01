@@ -365,7 +365,7 @@ A user's whole account derives from one secret. The engine manages it through
 ```ts
 const owner = await engine.appOwner; // AppOwner | null
 owner.id;       // public owner id used for relay routing
-owner.recoveryKey; // the secret to back up — a BIP39 phrase, or a legacy sf1_ key
+owner.recoveryKey; // the secret to back up — a BIP39 phrase, or an sf1_ key
 owner.mnemonic; // the phrase when phrase-backed; undefined for an sf1_ owner
 owner.writeKey; // bearer token presented to the relay (a capability)
 
@@ -392,8 +392,8 @@ await engine.restoreAppOwner(recoveryKey);
 // has data — so a wrong key/phrase or unreachable relay can't destroy what's here.
 //
 // UX, modelled on the Simply Finance iOS app's Restore screen:
-// - Keep Restore disabled until the input looks complete (12 or 24 words, or an
-//   sf1_ key), and trim it before passing it in.
+// - Keep Restore disabled until the input looks complete (12, 15, 18, 21, or 24
+//   words, or an sf1_ key), and trim it before passing it in.
 // - When the device is offline, say so up front and offer a backup file instead,
 //   rather than letting the user wait for a network timeout.
 // - Switch the button to "Restoring…" with a spinner and disable it before you
