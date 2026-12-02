@@ -504,6 +504,53 @@ class RekeyOwnerTest {
         }
     }
 
+    @Test
+    fun aFailedCredentialWriteLetsNoPushInFlightRecordDeliveryOnTheResetDatabase() = runBlocking {
+        val relay = OwnerRelay("http://relay.test")
+        network(relay)
+        val inner = InMemorySecureStorage(mapOf(mnemonicKey to Bip39.generate()))
+        var keystoreDown = false
+        val storage = object : SecureStorage by inner {
+            override fun setItem(key: String, value: String) {
+                if (keystoreDown && key == mnemonicKey) throw IOException("keystore unavailable")
+                inner.setItem(key, value)
+            }
+        }
+        val d = seeded(listOf(relay), storage)
+        try {
+            val oldId = d.engine.appOwner()!!.id
+            val oldKey = inner.getItem(mnemonicKey)
+            val gate = CompletableDeferred<Unit>()
+            relay.pushGate = gate
+            d.engine.insert("note", "body" to "in flight")
+            relay.pushBlocked.await()
+            // Written after that batch was read, so it waits in the outbox.
+            d.engine.insert("note", "body" to "unsent")
+            keystoreDown = true
+            try {
+                d.engine.rekeyAppOwner()
+                fail("the credential write was set to fail")
+            } catch (e: IOException) {
+                // The reset ran; the new credential never landed.
+            }
+            keystoreDown = false
+            // The push answers only now, after the reset emptied the outbox.
+            // Recording it would vouch for a relay that never got "unsent".
+            gate.complete(Unit)
+            d.engine.sync()
+
+            assertEquals(oldId, d.engine.appOwner()!!.id)
+            assertEquals(oldKey, inner.getItem(mnemonicKey))
+            assertNull(inner.getItem(retiringKey))
+            assertTrue(relay.closeCalls.isEmpty())
+            val rows = d.notes().map { it.updatedAt }
+            assertTrue(d.notes().any { it.body == "unsent" })
+            assertTrue(relay.eventIds(oldId).containsAll(rows))
+        } finally {
+            d.engine.close()
+        }
+    }
+
     // ----- Crash points --------------------------------------------------------
     // Each test lets the process die at one step, then boots a fresh engine on
     // the same database file and secure storage.

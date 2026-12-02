@@ -22,6 +22,9 @@ internal class OwnerRelay(val url: String) {
     // When set, the next pull waits on it — an in-flight request.
     @Volatile var pullGate: CompletableDeferred<Unit>? = null
     val pullBlocked = CompletableDeferred<Unit>()
+    // When set, the next push lands but its response waits on it.
+    @Volatile var pushGate: CompletableDeferred<Unit>? = null
+    val pushBlocked = CompletableDeferred<Unit>()
 
     fun owner(id: String): Owner? = synchronized(this) { owners[id] }
     fun eventIds(id: String): List<String> = synchronized(this) { owners[id]?.events?.map { it.eventId }.orEmpty() }
@@ -38,16 +41,24 @@ internal class OwnerRelay(val url: String) {
             return owner
         }
 
-        override suspend fun push(events: List<SyncEnvelope>): RelayClient.PushResult = synchronized(this@OwnerRelay) {
-            val owner = gate()
-            if (owner?.closed == true) gone()
-            if (events.any { it.ownerId != ownerId }) {
-                mismatchedPushes += ownerId
-                throw RelayClient.RelayException(400, """{"error":"Event owner mismatch"}""")
+        override suspend fun push(events: List<SyncEnvelope>): RelayClient.PushResult {
+            val result = synchronized(this@OwnerRelay) {
+                val owner = gate()
+                if (owner?.closed == true) gone()
+                if (events.any { it.ownerId != ownerId }) {
+                    mismatchedPushes += ownerId
+                    throw RelayClient.RelayException(400, """{"error":"Event owner mismatch"}""")
+                }
+                val target = owner ?: Owner(token).also { owners[ownerId] = it }
+                for (e in events) if (target.events.none { it.eventId == e.eventId }) target.events += e
+                RelayClient.PushResult(events.size, 0)
             }
-            val target = owner ?: Owner(token).also { owners[ownerId] = it }
-            for (e in events) if (target.events.none { it.eventId == e.eventId }) target.events += e
-            RelayClient.PushResult(events.size, 0)
+            pushGate?.let { gate ->
+                pushGate = null
+                pushBlocked.complete(Unit)
+                gate.await()
+            }
+            return result
         }
 
         override suspend fun pull(after: String): RelayClient.PullResult {
