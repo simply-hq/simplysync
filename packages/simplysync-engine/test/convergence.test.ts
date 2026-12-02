@@ -23,7 +23,7 @@ import {
   type SyncEngine,
   type Transport,
 } from "../src/index";
-import { fakeRelay, memoryDriver, memoryStorage, settle } from "./support";
+import { fakeRelay, memoryDriver, memoryStorage } from "./support";
 
 const schema = {
   note: { id: id("Note"), title: NonEmptyString, details: NonEmptyString },
@@ -62,8 +62,12 @@ function makeDevice(
     name,
     externalAppOwner: { id: "", mnemonic, writeKey: "" },
     // Only explicit sync() calls touch the relay, so the interleaving is fully
-    // controlled by this test rather than a background poller.
-    syncIntervalMs: 3_600_000,
+    // controlled by this test and fixed by the seed. With autoSync on, every
+    // write, boot and setTransports would also start a background pass that
+    // races the scripted ones: nearly twice the relay round-trips, an order
+    // that depends on scheduling, and a test whose run time grows with CPU
+    // contention rather than with the work it checks.
+    autoSync: false,
   });
   return { name, engine, db };
 }
@@ -84,7 +88,6 @@ async function syncAllToQuiescence(devices: Device[]): Promise<void> {
   for (let round = 0; round < devices.length + 3; round += 1) {
     for (const d of devices) {
       await d.engine.sync().catch(() => undefined);
-      await settle(d.engine);
     }
     const state = devices.map((d) => snapshot(d.db)).join("|");
     if (state === prev) return; // stable across a full round → done
@@ -114,7 +117,6 @@ describe("convergence (randomized property test)", () => {
         await d.engine.ready;
         const transports: Transport[] = [{ url: RELAY_URL }];
         d.engine.setTransports(transports);
-        await settle(d.engine);
         devices.push(d);
       }
 
@@ -181,7 +183,6 @@ describe("convergence (randomized property test)", () => {
         if (rng() < 0.5) {
           const syncer = pick(devices);
           await syncer.engine.sync().catch(() => undefined);
-          await settle(syncer.engine);
         }
       }
 
