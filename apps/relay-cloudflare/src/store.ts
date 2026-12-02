@@ -52,7 +52,6 @@ export interface Env {
   MAX_OWNERS: string;
   MAX_STREAMS_PER_COMPACT?: string;
   RELAY_DISABLED: string;
-  WRITE_LIMIT_SCOPE?: string;
 }
 
 export interface Config {
@@ -67,13 +66,6 @@ export interface Config {
   maxOwners: number;
   maxStreamsPerCompact: number;
   relayDisabled: boolean;
-  /**
-   * "owner" (default): one write budget per owner, so a leaked key can't hammer
-   * writes. "owner-ip": one budget per (owner, client IP), for deployments where
-   * one key is shared by unrelated people (anonymous channels), so one member's
-   * flood throttles that member instead of everyone sharing the key.
-   */
-  writeLimitScope: "owner" | "owner-ip";
 }
 
 export function readConfig(env: Env): Config {
@@ -90,7 +82,6 @@ export function readConfig(env: Env): Config {
     maxOwners: readPositiveInt(env.MAX_OWNERS, 100000),
     maxStreamsPerCompact: readPositiveInt(env.MAX_STREAMS_PER_COMPACT, 1000),
     relayDisabled: env.RELAY_DISABLED === "true",
-    writeLimitScope: env.WRITE_LIMIT_SCOPE === "owner-ip" ? "owner-ip" : "owner",
   };
 }
 

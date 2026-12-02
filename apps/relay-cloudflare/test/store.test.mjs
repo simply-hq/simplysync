@@ -125,7 +125,10 @@ test("reserveSeqRange hands consecutive pushes disjoint, monotonic, time-anchore
   // with base < seq <= high, which is what the usage subquery sums.
   assert.equal(first.high - first.base, 3);
   assert.equal(second.high - second.base, 2);
-  assert.equal(second.base, first.high, "consecutive pushes abut");
+  // Disjoint, not necessarily abutting: if the clock moved past first.high
+  // between the two pushes, the second jumps to the new time and leaves a gap,
+  // which is harmless (a cursor only needs seq to grow).
+  assert.ok(second.base >= first.high, "consecutive pushes never overlap");
   // A fresh counter starts at the push time, never 0: a rebuilt relay must
   // number events above every cursor an earlier incarnation handed out.
   assert.ok(first.base >= before, `first seq ${first.base} is not anchored to now`);
@@ -134,6 +137,20 @@ test("reserveSeqRange hands consecutive pushes disjoint, monotonic, time-anchore
   const empty = await reserveSeqRange(db, 0);
   assert.equal(empty.base, empty.high);
   assert.ok(empty.base >= second.high);
+});
+
+test("reserveSeqRange packs pushes back to back while the counter leads the clock", async () => {
+  // A burst faster than 1 event/ms pushes the counter ahead of wall-clock time;
+  // then max(value, now) keeps the counter and the ranges abut exactly.
+  let counter = Date.now() + 3_600_000;
+  const db = stubDb((_sql, [now, by]) => {
+    counter = Math.max(counter, now) + by;
+    return { value: counter };
+  });
+
+  const first = await reserveSeqRange(db, 3);
+  const second = await reserveSeqRange(db, 2);
+  assert.equal(second.base, first.high, "consecutive pushes abut");
 });
 
 test("reserveSeqRange with no counter row still yields an empty-safe range", async () => {
