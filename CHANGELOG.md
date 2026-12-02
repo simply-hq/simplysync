@@ -119,8 +119,8 @@ operators) observe without any code change on their side.
   when the delivery state was reset could still record itself on the reset
   outbox. That record made the backfill treat the relay as seeded, so edits the
   reset had dropped from the outbox never reached it, while sync reported
-  `Synced`. Kotlin engine. Swift is not affected: its credential write cannot
-  fail.
+  `Synced`. TypeScript and Kotlin engines. Swift is not affected: its
+  credential write cannot fail.
 - Tombstone purge (`purgeDeleted`, and `purgeRows` in TypeScript) stays
   refused after `rekeyAppOwner()` in a database that has synced. The re-key
   cleared every per-relay key the guard reads, so with no relay configured

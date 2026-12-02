@@ -39,6 +39,8 @@ function ownerRelay(host: string) {
   const owners = new Map<string, Owner>();
   const closeCalls: string[] = [];
   let offline = false;
+  // When set, the next push lands but its response waits on it.
+  let pushHold: { reached: () => void; released: Promise<void> } | null = null;
   const handle = async (url: URL, init?: RequestInit): Promise<Response> => {
     if (offline) throw new TypeError("fetch failed");
     const token = new Headers(init?.headers).get("authorization")?.slice(7) ?? "";
@@ -69,6 +71,12 @@ function ownerRelay(host: string) {
       for (const e of events) {
         if (!owner.events.some((x) => x.eventId === e.eventId)) owner.events.push(e);
       }
+      const hold = pushHold;
+      if (hold) {
+        pushHold = null;
+        hold.reached();
+        await hold.released;
+      }
       return json({ accepted: events.length, duplicate: 0 });
     }
     if (!owner) return json({ error: "Unknown owner" }, 404);
@@ -84,6 +92,18 @@ function ownerRelay(host: string) {
     handle,
     setOffline: (value: boolean) => {
       offline = value;
+    },
+    holdNextPush: () => {
+      let reached!: () => void;
+      let release!: () => void;
+      const blocked = new Promise<void>((resolve) => {
+        reached = resolve;
+      });
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      pushHold = { reached, released };
+      return { blocked, release };
     },
   };
 }
@@ -393,6 +413,47 @@ describe("rekeyAppOwner", () => {
     expect(engine.purgeDeleted({ olderThanMs: 0 }).purged).toBe(1);
     expect(await allNotes(engine)).toEqual([]);
     engine.close();
+  });
+
+  test("a failed credential write lets no push in flight record delivery on the reset database", async () => {
+    const relay = ownerRelay("relay.test");
+    const inner = memoryStorage({ [MNEMONIC]: createMnemonic() });
+    let keystoreDown = false;
+    const storage: SecureStorage = {
+      getItem: (k) => inner.getItem(k),
+      setItem: (k, v) =>
+        keystoreDown && k === MNEMONIC
+          ? Promise.reject(new Error("keystore unavailable"))
+          : inner.setItem(k, v),
+      removeItem: (k) => inner.removeItem(k),
+    };
+    const { engine } = await seeded([relay], { storage });
+    const oldOwner = (await engine.appOwner)!;
+    const oldKey = await inner.getItem(MNEMONIC);
+    const held = relay.holdNextPush();
+    engine.insert("note", { body: "in flight" });
+    const pass = engine.sync();
+    await held.blocked;
+    // Written after that batch was claimed, so it waits in the outbox.
+    engine.insert("note", { body: "unsent" });
+    keystoreDown = true;
+    await expect(engine.rekeyAppOwner()).rejects.toThrow("keystore unavailable");
+    keystoreDown = false;
+    // The push answers only now, after the reset emptied the outbox.
+    // Recording it would vouch for a relay that never got "unsent".
+    held.release();
+    await pass;
+    await engine.sync();
+    await settle(engine);
+
+    expect((await engine.appOwner)?.id).toBe(oldOwner.id);
+    expect(await inner.getItem(MNEMONIC)).toBe(oldKey);
+    expect(await inner.getItem(RETIRING)).toBeNull();
+    expect(relay.closeCalls).toEqual([]);
+    const notes = await allNotes(engine);
+    expect(notes.some((n) => n.body === "unsent")).toBe(true);
+    const onRelay = new Set(relay.owners.get(oldOwner.id)!.events.map((e) => e.eventId));
+    expect(notes.filter((n) => !onRelay.has(n.updatedAt))).toEqual([]);
   });
 
   test("refuses without changing anything", async () => {

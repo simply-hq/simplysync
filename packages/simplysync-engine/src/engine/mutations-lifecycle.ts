@@ -827,7 +827,12 @@ export function createLifecycle(
       store.resetOwnerSyncState();
       await deps.secureStorage.setItem(mnemonicKey, next.recoveryKey);
     } catch (caught) {
-      state.identity = previous;
+      // A fresh object, not `previous`: a pass whose request was in flight
+      // across the reset still holds `previous`, and with it back in place its
+      // late delivery record would land on the reset outbox. The push cursor it
+      // writes then tells the backfill the relay is seeded, and the edits the
+      // reset took out of the outbox never reach it.
+      state.identity = { ...previous };
       if (closeOldOwner) {
         await Promise.resolve(deps.secureStorage.removeItem(retiringKey)).catch(
           () => undefined,
