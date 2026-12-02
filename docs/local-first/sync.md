@@ -697,3 +697,11 @@ what the design guarantees; availability is what self-hosting is for.
   have it yet). It re-seeds current rows, not history, cannot reach data
   already pulled with the old phrase, and leaves blobs to the app
   ([details](#my-recovery-phrase-leaks)).
+- A stored recovery credential that reads back but does not parse (a corrupted
+  or truncated secure-storage value) is treated as absent: the engine mints a
+  new owner and overwrites the stored value. Local rows are kept and re-seeded
+  under the new owner, so the device silently splits from the owner's other
+  devices, and events already sealed for the old owner are refused by the
+  relay. Restoring the original phrase with `restoreAppOwner` recovers the old
+  owner. A storage read that throws fails boot instead. Refusing to boot on an
+  unparseable value is planned; it needs a recovery path in apps first.
