@@ -10,11 +10,16 @@ public enum EngineError: Error, CustomStringConvertible {
     /// anywhere else. The payload names the condition so the app can offer the
     /// matching next step (wait for sync, or export a backup first).
     case resetUnsafe(String)
+    /// `restoreAppOwner` found the owner closed (`410`): this credential was
+    /// retired by a re-key, most likely because it leaked. Ask for the new one.
+    case ownerClosed
 
     public var description: String {
         switch self {
         case .noBackup:
             return "No backup found for this recovery phrase (the relay is empty or unreachable). Nothing was changed. Use force to switch to a new owner."
+        case .ownerClosed:
+            return "This recovery key or phrase was retired and its data deleted from the sync service. Nothing was changed."
         case .databaseNotReady:
             return "Database not ready."
         case .identityNotReady:
@@ -201,14 +206,23 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
         if !force {
             let bases = lock.withLock { transports.map { Self.normalizeBase($0.url) } }
             var hasBackup = false
+            var retired = false
             for base in bases {
                 guard let relay = transport(for: base, identity: restored) else { continue }
-                if let result = try? await relay.pull(after: ""), !result.events.isEmpty {
-                    hasBackup = true
-                    break
+                do {
+                    if !(try await relay.pull(after: "")).events.isEmpty {
+                        hasBackup = true
+                        break
+                    }
+                } catch RelayClient.RelayError.http(410, _) {
+                    // Closed on purpose (POST /v1/owner/close), most likely
+                    // because this credential leaked. Never adopt it.
+                    retired = true
+                } catch {
+                    // Try the next relay.
                 }
             }
-            if !hasBackup { throw EngineError.noBackup }
+            if !hasBackup { throw retired ? EngineError.ownerClosed : EngineError.noBackup }
         }
         switchOwner(recoveryKey: restored.recoveryKey, identity: restored)
         if !lock.withLock({ transports }).isEmpty { Task { await self.sync() } }
