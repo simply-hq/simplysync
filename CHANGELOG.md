@@ -103,6 +103,11 @@ operators) observe without any code change on their side.
 - Snapshot export reads rows and delivery metadata in one transaction, so a
   backup describes a single committed state. (#8)
 
+### Removed
+
+- Cloudflare relay: the undocumented `WRITE_LIMIT_SCOPE` variable. It was
+  parsed but never applied; the write budget has always been per owner.
+
 ## 2026-10-21
 
 ### Added
