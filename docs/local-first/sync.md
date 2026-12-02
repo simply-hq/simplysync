@@ -66,7 +66,9 @@ device's change lands within a round trip. A local write or an explicit
 `sync()` cuts the wait short. Against a relay that advertises nothing, a change
 made on another device shows up on the next poll, write, or focus — set a
 shorter interval if the app needs faster cross-device updates there.
-`longPoll: false` turns the held-open pull off. After a *terminal* failure (400/401/403/413) it backs the
+`longPoll: false` turns the held-open pull off. (Long-polling is TypeScript
+engine only; the Swift and Kotlin engines poll every `syncIntervalMs`, also
+60 s by default.) After a *terminal* failure (400/401/403/413) it backs the
 poller off to 5 minutes so it doesn't hammer a relay that's rejecting the batch —
 while still retrying immediately on focus/online/write. A `429` also uses the
 five-minute backoff but remains nonterminal; network and 5xx failures retry at
@@ -124,7 +126,7 @@ streamKey =           HKDF-Expand(PRK, "stream-key",  32)
 **Mnemonic → SLIP-21** with SimplySync's fixed labels:
 
 ```
-entropy   = mnemonicToEntropy(mnemonic)                    // 32 bytes
+entropy   = mnemonicToEntropy(mnemonic)                    // 16–32 bytes (12–24 words)
 node0     = HMAC-SHA512("Symmetric key seed", entropy)     // SLIP-21 master
 node(lbl) = HMAC-SHA512(parent[0:32], 0x00 || lbl)         // per path element
 slip21(p) = node(...p)[32:64]
@@ -265,9 +267,14 @@ Body: { "ownerId": string, "streamIds": string[] }
 - Idempotent — unknown or already-compacted `streamIds` are a no-op. Each id
   must match the sealed form (base64url, 22 chars) or the request is `400`;
   more than `MAX_STREAMS_PER_COMPACT` ids → `413`.
-- The engine calls this from its durable purge queue after `purgeDeleted()` /
-  `purgeRows()`, batching ids and retrying every relay that hasn't acked, so a
-  relay that was down still gets the purge on a later sync.
+- In a synced database the engine never calls this for new deletes:
+  `purgeDeleted()` and `purgeRows()` return `{ purged: 0 }` once relay history
+  exists, so nothing is enqueued. The TypeScript engine still drains its
+  durable purge queue (`_sync_purge`) on every sync, batching ids and retrying
+  every relay that hasn't acked, but the only entries are ones written before
+  that guard existed (or by a database that hard-purged before it ever used a
+  relay). The Swift and Kotlin engines never call this endpoint. Tombstones
+  stay on the relay by design; see Known limitations below.
 
 ### `POST /v1/owner/close` — retire a leaked recovery phrase
 
@@ -469,9 +476,10 @@ in [SECURITY.md](../../SECURITY.md).
 
 - **Versioning:** `SyncEnvelope.version` and `SyncPayload.schemaVersion` default
   to `1`. Additive tables/columns stay on version 1. A build that meets a column it
-  does not know applies the row without it and retains the payload; the boot
-  sweep after the upgrade that adds the column fills it in (a strictly newer
-  local version of the row supersedes the retained values instead). If payload meaning changes,
+  does not know applies the row without it; the TypeScript engine also retains
+  the payload, and the boot sweep after the upgrade that adds the column fills
+  it in (a strictly newer local version of the row supersedes the retained
+  values instead). The Swift and Kotlin engines drop the unknown value. If payload meaning changes,
   bump the engine config's `schemaVersion`; older clients durably defer the
   opaque payload, and an upgraded client replays it after declaring support.
   Bump and branch rather than mutating meaning in place — old envelopes live
@@ -667,9 +675,22 @@ what the design guarantees; availability is what self-hosting is for.
 
 - Row-level LWW only; no field-level merge or richer CRDTs.
 - Single owner per client; no sharing/multi-owner yet.
-- No transport compression or batching backpressure beyond the push/pull caps.
+- Pull responses are gzip-compressed when the client accepts it (Go relay
+  explicitly, Cloudflare at the edge); pushes are not compressed, and there is
+  no batching backpressure beyond the push/pull caps.
+- Tombstones are retained by design in a synced database, locally and on the
+  relay (compaction keeps the newest event per row, which is the tombstone).
+  A row may only disappear because an authenticated event with a higher HLC
+  says so; a rule like "the event is absent, so drop the row" would let a
+  withholding relay, a long-offline device, a re-seed after a relay wipe, or a
+  restored backup resurrect or destroy data. A tombstone carries the row's
+  full last content, so deleted content stays in the local database and,
+  encrypted, on the relay. Estimated cost: roughly 0.6–1 KB per tombstone on
+  the relay, on the order of 1 MB per 1,000 deleted rows, against a default
+  per-owner quota of 1 GiB.
 - Blob chunks are never auto-deleted: reclaiming bytes from a soft-deleted
-  manifest needs an offline relay GC pass. Out of scope for v1.
+  manifest needs an offline relay GC pass. Out of scope for v1. Unreclaimed
+  chunks are a larger source of growth than tombstones.
 - Relay auth is a bearer capability; rotating the write key in place is not
   implemented. A leaked phrase is handled by moving to a new owner:
   `rekeyAppOwner()` in the TypeScript engine (the Swift and Kotlin ports do not

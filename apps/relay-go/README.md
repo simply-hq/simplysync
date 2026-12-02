@@ -46,8 +46,15 @@ runs on any Linux distro (glibc *or* musl/Alpine).
 | `MAX_EVENT_BYTES` | `262144` | per-event cap (256 KiB) |
 | `MAX_BLOB_BYTES` | `8388608` | per-chunk cap (8 MiB) |
 | `MAX_EVENTS_PER_PUSH` / `_PULL` | `1000` / `5000` | batch bounds |
+| `DEFAULT_EVENTS_PER_PULL` | `1000` | pull page size when the client omits `limit` |
+| `MAX_PULL_BYTES` | `8388608` | byte ceiling on one pull page (8 MiB), independent of the count cap |
+| `MAX_PULL_WAIT_SECONDS` | `25` | longest a pull with `wait=` is held open (long-poll); advertised as `X-SimplySync-Max-Wait`; `0` disables |
 | `MAX_STREAMS_PER_COMPACT` | `1000` | max streamIds per `POST /v1/streams/compact` (client-driven tombstone GC) |
 | `COMPACTION_INTERVAL_MS` | `21600000` | log compaction cadence; `0` disables |
+| `MAX_OWNERS` | `100000` | fleet-wide owner cap |
+| `RATE_LIMIT_ENABLED` | `true` | `0`/`false` turns every limiter below off |
+| `RATE_LIMIT_API` | `120` | per-IP request budget per 10 s (`/health` and CORS preflight exempt) |
+| `RATE_LIMIT_WRITE` | `60` | per-owner write budget per 10 s (push, blob upload, stream compaction) |
 | `RATE_LIMIT_CREATE` | `5` | per-IP owner-creation budget per minute (bounds fleet-row spam) |
 | `TRUST_PROXY_HEADERS` | `false` | trust `CF-Connecting-IP` / `X-Forwarded-For` for the client IP. **Off = key limiters on the real socket peer** (safe when directly exposed). Set `1` only behind a proxy that *overwrites* these headers (Cloudflare, or the provided Caddyfile) — otherwise a client forges them to bypass every per-IP limit and the admin lockout. |
 | `ADMIN_TOKEN` | — | enables the dashboard; unset => admin paths 404 |
