@@ -74,8 +74,8 @@ This is the state of `main`; "No" means the API does not exist in that engine.
 | Non-relay transport | No | `CloudKitTransport` ([iCloud](./icloud.md)) | No |
 | Retain a payload's unknown columns and fill them after an upgrade | Yes | No: unknown columns are dropped | No: unknown columns are dropped |
 | Encrypted DB export/import in the engine | `exportDatabase` / `importDatabase` | No | No: `SnapshotCrypto` envelope only |
-| Re-key to a new owner, keeping local data | `rekeyAppOwner` / `closePreviousAppOwner` | `rekeyAppOwner` / `closePreviousAppOwner` | No |
-| Encrypted blobs | Protocol primitives only (`encryptBlob`, `decryptBlob`); the app uploads and downloads chunks | Kit primitives only (`Blob.encrypt`, `Blob.decrypt`, `RelayClient.putBlob` / `hasBlob` / `getBlob`); the app stores manifests and moves chunks | No |
+| Re-key to a new owner, keeping local data | `rekeyAppOwner` / `closePreviousAppOwner` | `rekeyAppOwner` / `closePreviousAppOwner` | `rekeyAppOwner` / `closePreviousAppOwner` |
+| Encrypted blobs | Protocol primitives only (`encryptBlob`, `decryptBlob`); the app uploads and downloads chunks | Kit primitives only (`Blob.encrypt`, `Blob.decrypt`, `RelayClient.putBlob` / `hasBlob` / `getBlob`); the app stores manifests and moves chunks | Kit primitives only (`Blob.encrypt`, `Blob.decrypt`, `RelayClient.putBlob` / `hasBlob` / `getBlob`), as in Swift |
 | Local tombstone purge (only in a database that never used a relay; tombstones are retained in a synced database on every engine) | `purgeDeleted`, `purgeRows` | `purgeDeleted` | `purgeDeleted` |
 | Relay stream-compaction queue (`_sync_purge`) | Yes (drains entries from older versions) | No | No |
 | Sync log, public pending-outbox count | `getSyncLog`, `getPendingOutboxCount` | No | No |
@@ -206,7 +206,8 @@ for relay-free device switches — AES-256-GCM keyed either by the recovery phra
 (`deriveBackupKeyBytes`, SLIP-21 `["SimplySync","BackupKey"]`) or by a passphrase
 (PBKDF2-HMAC-SHA256, default 600k iterations). It is crypto only: the engine has
 no `exportDatabase` / `importDatabase`, so the app serializes and restores the
-rows itself. **Not ported:** binary blobs.
+rows itself. **Blobs** are kit-level and caller-managed, as in TypeScript and
+Swift.
 
 ## Identity derivation & the interop boundary
 

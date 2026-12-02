@@ -85,9 +85,8 @@ data** — see `encryptPayload` in
 - **Tamper with, swap, or reorder blob chunks.** Each chunk is
   content-hash-verified before decryption and AEAD-bound to its owner/blob/index.
   (Blob encryption exists as low-level primitives in the TypeScript protocol
-  and the Swift kit, which read each other's blobs — no engine uploads or
-  downloads blobs for you. The Kotlin port does not handle blobs at all, so it
-  cannot read a blob written by the others.)
+  and the Swift and Kotlin kits, which read each other's blobs — no engine
+  uploads or downloads blobs for you.)
 - **Recover your key or phrase from `relayAuth`.** `relayAuth` and `dataKey` are
   independent derivation outputs; one does not reveal the other. The relay only
   ever stores the **SHA-256 hash** of `relayAuth`, never the value itself.
@@ -150,7 +149,7 @@ We would rather state this plainly than have you infer it:
   per key; SimplySync is far below that at any realistic device volume, but the
   ceiling is fixed rather than enforced, and one `dataKey` covers both envelopes
   and blob chunks. The only rotation is a move to a new phrase:
-  `rekeyAppOwner()` (TypeScript and Swift engines) re-seeds current rows under a new owner
+  `rekeyAppOwner()` (every engine) re-seeds current rows under a new owner
   and closes the old one on the relays; it cannot recall what was already
   pulled with the old phrase.
 

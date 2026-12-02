@@ -8,7 +8,7 @@ existing SimplySync network with no protocol changes.
 It ships **two layers**: the protocol core (identity, envelope, HLC, relay client)
 and a near-complete port of `@simplysync/engine` — a typed schema, a local SQLite
 store, typed `insert`/`update`/`upsert`, reactive `StateFlow` queries (the Compose
-`useQuery` analog), owner restore/reset, and the push/pull/last-writer-wins sync
+`useQuery` analog), owner restore/reset/re-key, and the push/pull/last-writer-wins sync
 loop. Same developer experience as the React version; see the
 [**Client API → Kotlin**](../../../docs/local-first/guide.kotlin.md)
 guide.
@@ -60,7 +60,8 @@ runtimeOnly("org.xerial:sqlite-jdbc:3.45.3.0")
 | `Identity.kt` | Versioned identity derivation. New phrases use the cross-platform `SimplySync` SLIP-21 profile; the `Evolu` legacy profile keeps existing Android owners recoverable. |
 | `Hlc.kt` | Hybrid Logical Clock string + monotonic clock (send/receive/seed). |
 | `Envelope.kt` | The on-the-wire `SyncEnvelope` (AES-256-GCM, ct‖tag) + `SyncPayload`. |
-| `RelayClient.kt` | `POST/GET /v1/events` over OkHttp with the `relayAuth` bearer token. |
+| `RelayClient.kt` | `POST/GET /v1/events`, `POST /v1/owner/close` and `PUT/HEAD/GET /v1/blobs/:hash` over OkHttp with the `relayAuth` bearer token. |
+| `Blob.kt` | Encrypted blob chunks + manifest (`encryptBlob` / `decryptBlob` port); caller-managed. |
 | `SnapshotCrypto.kt` | Encrypted DB-snapshot envelope (recovery-phrase + passphrase keyings). |
 
 Plus the **engine layer** (the `@simplysync/engine` port):
@@ -73,7 +74,7 @@ Plus the **engine layer** (the `@simplysync/engine` port):
 | `Store.kt` | DDL + system columns, `_sync_*` tables, `writeRow`, value coercion. |
 | `Query.kt` | `Query<T>` + a reactive cache. |
 | `EngineTypes.kt` | `MutationResult`, `AppOwner`, `SyncState`, `Transport`, config/deps. |
-| `SyncEngine.kt` | Mutations, typed reactive `StateFlow` queries, sync loop, owner restore/reset. |
+| `SyncEngine.kt` | Mutations, typed reactive `StateFlow` queries, sync loop, owner restore/reset/re-key. |
 
 ## Build & test
 

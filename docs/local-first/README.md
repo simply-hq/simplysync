@@ -80,7 +80,7 @@ ciphertext-only relay.
   [Self-hosting](./self-hosting.md).
 - **No accounts to phish** — identity derives from one secret (a recovery key or a BIP39 phrase).
 - **A real database** — typed schema, [Kysely](https://kysely.dev) queries (joins, filters, ordering), and a reactive `useQuery` for React.
-- **Scales past memory** — keyset-paginated, resumable sync; the TypeScript protocol and the Swift kit have encrypted blob primitives so images can travel as tiny manifests with lazily fetched encrypted chunks (the app wires the chunk upload/download; Kotlin has no blob support yet).
+- **Scales past memory** — keyset-paginated, resumable sync; the TypeScript protocol and the Swift and Kotlin kits have encrypted blob primitives so images can travel as tiny manifests with lazily fetched encrypted chunks (the app wires the chunk upload/download).
 
 ## Good to know
 
