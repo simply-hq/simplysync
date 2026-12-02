@@ -174,6 +174,49 @@ class Store(private val schema: Schema, private val config: SyncEngineConfig) {
     }
 
     /**
+     * Re-key: keep every app row, tombstone and deferred event, forget what
+     * belongs to the old owner's relay accounts. The outbox goes whole — this
+     * engine seals at write time, so every queued envelope is encrypted for the
+     * old owner and names its ownerId; no relay would take it for the new one —
+     * and so do the seen set and every relay's `cursor:`, `push:`, `backfill:`
+     * and `epoch:` keys, configured or merely remembered. With no `push:` or
+     * `backfill:` marker left, the next pass re-seeds each relay through the
+     * ordinary backfill, sealed under whichever owner is current by then.
+     *
+     * Safe under either owner, which is what lets the engine run it before the
+     * new credential is durable: under the old owner it is a wiped-relay
+     * re-seed that the relays dedupe by event id.
+     */
+    fun resetOwnerSyncState() {
+        val driver = driver ?: return
+        driver.transaction {
+            driver.exec("delete from \"$OUTBOX\"")
+            driver.exec("delete from \"$SEEN\"")
+            driver.exec(
+                "delete from \"$META\" where key glob 'cursor:*' or key glob 'push:*' " +
+                    "or key glob 'backfill:*' or key glob 'epoch:*'",
+            )
+        }
+    }
+
+    /**
+     * Whether [base] already holds everything this device would send it: its
+     * backfill ran and nothing in the outbox sits above its push high-water
+     * mark. This engine records no per-event acknowledgements, so the mark is
+     * the whole delivery record; outbox ids are this device's HLCs (or rows'
+     * own, re-emitted by the backfill before any push), so "nothing above the
+     * mark" means nothing left to send.
+     */
+    fun relayCaughtUp(base: String): Boolean {
+        val driver = driver ?: return false
+        if (getMeta("backfill:$base") == null) return false
+        return driver.select(
+            "select 1 from \"$OUTBOX\" where event_id > ? limit 1",
+            listOf(SqliteValue.Text(getMeta("push:$base") ?: "")),
+        ).isEmpty()
+    }
+
+    /**
      * Whether an event id already sits in the outbox. The write path asks this only
      * for caller-supplied HLCs; engine-minted ones are unique by construction.
      */

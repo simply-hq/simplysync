@@ -298,6 +298,11 @@ engine.restoreAppOwner(recoveryKey)               // refuses to wipe unless the 
 engine.restoreAppOwner(recoveryKey, force = true)
 ```
 
+Restore throws `EngineException` when nothing changed. `status == 410` means a
+relay closed that owner on purpose — the phrase was retired by a
+[re-key](#re-key-after-a-leaked-phrase) — so ask for the new phrase instead of
+saying "no backup found".
+
 For a BIP39 phrase, restore probes both the current cross-platform profile and
 the older Evolu-derived Android profile, then selects the owner that actually has
 relay data. If you already know the profile (including an offline forced
@@ -339,6 +344,53 @@ that platform.
 
 Both call your `reloadApp` afterward so the UI re-evaluates against the new owner.
 
+### Re-key after a leaked phrase
+
+`rekeyAppOwner` moves this device's data to a **new** owner and keeps every
+row: the opposite of reset. Every configured relay is re-seeded with the
+current rows under the new owner, then the old owner is closed on each relay
+that holds the new copy, so the leaked phrase stops working there.
+
+```kotlin
+// UX: run it from a synced device, behind a confirm that says what it does:
+// "Creates a new recovery phrase and deletes the synced copy under the old one.
+// Your other devices will need the new phrase."
+val result = engine.rekeyAppOwner()           // or rekeyAppOwner(recoveryKey = phrase)
+showRecoveryPhrase(result.owner.recoveryKey)  // the only credential from now on
+
+if (result.closed.any {
+        it.outcome == OwnerCloseResult.Outcome.PENDING || it.outcome == OwnerCloseResult.Outcome.FAILED
+    }
+) {
+    // A relay was unreachable or still uploading. Its old copy is kept and the
+    // old credential is remembered; retry later (boot also retries on its own).
+    val again = engine.closePreviousAppOwner()
+}
+```
+
+- `closed` has one `OwnerCloseResult(url, outcome, message)` per configured
+  relay: `CLOSED`, `NOT_FOUND` (the relay never held the old owner), `PENDING`
+  (not attempted: no new copy there yet), or `FAILED`.
+- `closeOldOwner = false` re-keys without closing anything; the old credential
+  is then forgotten.
+- No reload: `appOwner()` returns the new owner immediately.
+- Other devices get a terminal `NotSynced(status = 410)` once the old owner is
+  closed. Restore the new phrase on them with `restoreAppOwner` — after letting
+  them sync before the re-key, because restore replaces local data.
+- A phrase is derived with the current owner's profile, so an owner on the
+  legacy `EVOLU_LEGACY_V1` profile gets a new phrase on that profile (restore
+  on another Kotlin device finds it; TypeScript and Swift cannot read either
+  phrase). Moving such an owner to an `sf1_` key is refused unless
+  `closeOldOwner = false`.
+- Refuses with `EngineException`, changing nothing, under `externalAppOwner`,
+  for the current credential, or while an earlier re-key's close is still
+  pending.
+
+Re-keying cannot recall data someone already pulled with the old phrase, and
+blob chunks are not migrated. See
+[…my recovery phrase leaks?](./sync.md#my-recovery-phrase-leaks) for the
+crash-safety guarantees and limits.
+
 ## Syncing with a relay
 
 ### Connecting a relay & sync state
@@ -366,8 +418,10 @@ Watch progress with `engine.syncState` (`getSyncState()` for a synchronous read)
 | `Synced(lastSyncedAt)` | Up to date. |
 | `NotSynced(error, terminal, status)` | Failed. |
 
-A **terminal** failure (auth/quota/bad request — 400/401/403/413) won't fix itself
-by retrying the same batch, so the engine backs the poller off.
+A **terminal** failure (auth/quota/bad request — 400/401/403/410/413) won't fix
+itself by retrying the same batch, so the engine backs the poller off. Status
+`410` means the owner was closed by a re-key on another device: prompt for the
+new phrase.
 
 With multiple relays, every one receives a full copy of the outbox and
 `SyncState` stays `Synced` while **any** relay works. For the per-relay truth —
@@ -389,8 +443,12 @@ Cloudflare or on your own server ([Self-hosting](./self-hosting.md)).
   `(Row) -> T` mapper instead of a typed query builder.
 - **`StateFlow`, not hooks.** Compose collects `liveQuery(...).collectAsState()`
   and `syncState.collectAsState()` instead of `useQuery` / `useSyncState`.
-- **Not ported:** binary blobs and the fluent index builder. The
-  encrypted DB snapshot format *is* ported separately as `SnapshotCrypto`.
+- **Blobs are kit-level, caller-managed** (as in TypeScript and Swift):
+  `Blob.encrypt` / `decryptChunk` / `decrypt` and `RelayClient.putBlob` /
+  `hasBlob` / `getBlob`. Storing the manifest, queueing uploads and caching
+  chunks is the app's job.
+- **Not ported:** the fluent index builder. The encrypted DB snapshot format
+  *is* ported separately as `SnapshotCrypto`.
 - **A legacy mnemonic profile.** New phrases interoperate with TS/Swift; Kotlin
   additionally retains Evolu-derived owners for safe Android upgrades ([Identity management](#identity-management)).
 

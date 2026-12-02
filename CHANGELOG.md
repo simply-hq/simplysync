@@ -15,7 +15,17 @@ operators) observe without any code change on their side.
 - Swift kit: encrypted blob primitives (`Blob.encrypt`, `Blob.decryptChunk`,
   `Blob.decrypt`) and `RelayClient.putBlob` / `hasBlob` / `getBlob`, byte
   compatible with the TypeScript `encryptBlob` format. Kit-level and
-  caller-managed, as in TypeScript; Kotlin has no blob support. (#9)
+  caller-managed, as in TypeScript. (#9)
+- Kotlin kit: the same encrypted blob primitives (`Blob.encrypt`,
+  `Blob.decryptChunk`, `Blob.decrypt`) and `RelayClient.putBlob` / `hasBlob` /
+  `getBlob`, byte compatible with TypeScript and Swift.
+- Kotlin engine: `rekeyAppOwner()` and `closePreviousAppOwner()`, with the
+  TypeScript semantics, crash table and refusals. A new phrase is derived with
+  the current owner's mnemonic profile, and moving a legacy Evolu-profile owner
+  to an `sf1_` key while closing is refused. `RelayTransport` gains
+  `closeOwner()` (a default that fails, so existing implementations compile).
+  The backfill that seeds a new, wiped or re-keyed relay now also carries
+  opaque deferred events.
 - `createIdFromString(input)` derives a stable row id from a string (SHA-256,
   first 16 bytes, base64url, the same shape as `createId`), so two devices
   doing the same follow-up work write one row instead of two. It is async.
@@ -49,8 +59,8 @@ operators) observe without any code change on their side.
   configured relay under the new owner, then closes the old owner on the
   relays that hold the new copy. A relay that is unreachable is reported
   `pending`, and `closePreviousAppOwner()` (also run at boot when sync is
-  automatic) retries the close. Blobs are not migrated. TypeScript engine
-  only. (#20)
+  automatic) retries the close. Blobs are not migrated. TypeScript engine;
+  Swift and Kotlin followed. (#20)
 - Swift engine: `rekeyAppOwner(recoveryKey:closeOldOwner:)` and
   `closePreviousAppOwner()`, with the TypeScript semantics, crash order and
   `<name>:retiringOwner` slot; boot retries a pending close whenever
@@ -101,6 +111,10 @@ operators) observe without any code change on their side.
   `EngineError.ownerClosed` (the relay answered `410`) instead of
   `EngineError.noBackup`. **Behaviour change** for apps that switch
   exhaustively over `EngineError`: it gains `ownerClosed` and `rekeyRefused`.
+- Kotlin engine: restoring a phrase whose owner a relay closed reported "No
+  backup found". It now throws `EngineException` with `status` 410 and says
+  the phrase was retired, as TypeScript does. Sync already reported a closed
+  owner as a terminal `badRequest` with status 410.
 - A sync pass now always terminates. Each pass pulls at most 1,000 pages per
   relay and refuses a page whose cursor the pass already moved past, reporting
   a non-terminal `serverError`; the next pass resumes from the stored cursor.

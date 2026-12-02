@@ -292,14 +292,15 @@ Body: { "ownerId": string }
   owner → `404`, and close never creates one.
 - It cannot un-leak anything. Whoever holds the phrase may already have pulled
   and decrypted the log. Close is the last step of a re-key, which the
-  TypeScript and Swift engines run as one call, `engine.rekeyAppOwner()` — see
+  All three engines run as one call, `engine.rekeyAppOwner()` — see
   […my recovery phrase leaks?](#my-recovery-phrase-leaks).
 - Anyone holding the token can call it, the attacker included. That costs the
   user a re-key, never data.
-- The TypeScript and Swift engines treat a `410` as a terminal `badRequest`
-  failure carrying `status: 410`; they do not re-upload the way they do after a
+- Every engine treats a `410` as a terminal `badRequest`
+  failure carrying `status: 410`; it does not re-upload the way it does after a
   wiped relay, and restoring a closed owner reports the phrase as retired
-  (`EngineError.ownerClosed` in Swift) instead of "no backup". Apps should
+  (`EngineError.ownerClosed` in Swift, `EngineException` with `status` 410 in
+  Kotlin) instead of "no backup". Apps should
   prompt for the new phrase. Some relays predate this endpoint and
   answer `404`, which looks like an unknown owner.
 
@@ -629,6 +630,19 @@ Keychain call is synchronous, so it runs all three writes inside one hold of
 its engine lock instead; a pass already awaiting the network compares its
 owner under that lock before it selects, records or applies anything.
 
+The Kotlin engine keeps the same order and crash table but reaches it
+differently. Its secure storage is synchronous, so the retiring write, the
+reset and the new-credential write all run under the engine lock that every
+seal, push record and pull apply also takes; no pass can interleave, and one
+reset suffices. It seals envelopes when a row is written, so the reset
+discards the whole outbox (every envelope is encrypted for the old owner) and
+the backfill rebuilds it under whichever owner is current. Opaque deferred
+events ride that backfill too, sealed then rather than queued unsealed. "Holds
+the new copy" means the relay's backfill ran and nothing in the outbox sits
+above its push high-water mark. A new phrase is derived with the current
+owner's mnemonic profile (see
+[Client API → Kotlin](./guide.kotlin.md#re-key-after-a-leaked-phrase)).
+
 **What re-keying cannot do.** Anyone who already pulled the old log keeps it
 and the old phrase decrypts it forever — close deletes only the relays' copies.
 Blob chunks are AEAD-bound to the old `ownerId` and stored under it, and the
@@ -701,8 +715,7 @@ what the design guarantees; availability is what self-hosting is for.
   chunks are a larger source of growth than tombstones.
 - Relay auth is a bearer capability; rotating the write key in place is not
   implemented. A leaked phrase is handled by moving to a new owner:
-  `rekeyAppOwner()` in the TypeScript and Swift engines (the Kotlin port does
-  not have it yet). It re-seeds current rows, not history, cannot reach data
+  `rekeyAppOwner()`, available in every engine. It re-seeds current rows, not history, cannot reach data
   already pulled with the old phrase, and leaves blobs to the app
   ([details](#my-recovery-phrase-leaks)).
 - A stored recovery credential that reads back but does not parse (a corrupted
