@@ -5,6 +5,14 @@ set -eu
 preset=${1:-react-native}
 source_root=$(git rev-parse --show-toplevel)
 source_revision=$(git -C "$source_root" rev-parse HEAD)
+
+# This check clones from the local repository over file://. A shallow source
+# makes Git fetch every object in its own subprocess, so fail fast instead of
+# spending minutes per clone.
+if [ "$(git -C "$source_root" rev-parse --is-shallow-repository)" = true ]; then
+    printf '%s\n' "This check needs full history; run: git fetch --unshallow" >&2
+    exit 2
+fi
 check_root=$(mktemp -d "${TMPDIR:-/tmp}/simplysync-scaffold-check.XXXXXX")
 
 cleanup() {
@@ -59,7 +67,7 @@ sh "$source_root/clone-simplysync.sh" \
             test -f "$app_dir/dist/app.js"
             test -f "$app_dir/dist/sql-wasm.wasm"
             test -f "$app_dir/dist/tokens.css"
-            grep -F "I saved this key" "$app_dir/main.tsx" >/dev/null
+            grep -F "Keep your recovery key" "$app_dir/main.tsx" >/dev/null
             grep -F "Already have a recovery key?" "$app_dir/main.tsx" >/dev/null
             grep -F "Add another device" "$app_dir/main.tsx" >/dev/null
             grep -F "no one can recover your synced data" "$app_dir/main.tsx" >/dev/null

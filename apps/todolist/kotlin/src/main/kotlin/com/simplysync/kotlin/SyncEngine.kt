@@ -4,6 +4,7 @@ import java.time.Instant
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -90,7 +91,12 @@ class SyncEngine(
     private val mnemonicProfileKey = "${config.name}:mnemonicIdentityProfile"
     private val liveFlows = HashMap<String, MutableStateFlow<List<Any?>>>()
 
-    private val bootJob: Job = scope.launch { boot() }
+    // Created unstarted and started from the `init` block at the very end of
+    // this class. Launching it here ran boot() on another thread while the
+    // constructor was still initialising the properties declared below, so
+    // boot could read a `by lazy` field that was still null, fail, and leave
+    // the engine in its initial state for good.
+    private val bootJob: Job = scope.launch(start = CoroutineStart.LAZY) { boot() }
 
     internal enum class Mode { INSERT, UPDATE, UPSERT, DELETE, RESTORE }
 
@@ -1441,6 +1447,12 @@ class SyncEngine(
     private fun describe(e: Throwable): String = when (e) {
         is RelayClient.RelayException -> "HTTP ${e.status}: ${e.bodyText}"
         else -> e.message ?: e.toString()
+    }
+
+    // Must stay the last initializer in the class: every property above is
+    // initialised before boot() can observe the engine. See `bootJob`.
+    init {
+        bootJob.start()
     }
 }
 
