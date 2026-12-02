@@ -40,6 +40,13 @@ operators) observe without any code change on their side.
 - Docs: a Common pitfalls page, an API reference page with React, Swift and
   Kotlin tabs, identity UX in the Client API examples, and a per-engine
   feature-support table in the README and the native client guide. (#5, #7)
+- `rekeyAppOwner()` moves a device's data to a new recovery phrase, the
+  response to a leaked one. It keeps every row and tombstone, re-seeds each
+  configured relay under the new owner, then closes the old owner on the
+  relays that hold the new copy. A relay that is unreachable is reported
+  `pending`, and `closePreviousAppOwner()` (also run at boot when sync is
+  automatic) retries the close. Blobs are not migrated. TypeScript engine
+  only. (#20)
 
 ### Changed
 
@@ -81,6 +88,14 @@ operators) observe without any code change on their side.
 
 ### Fixed
 
+- A sync pass now always terminates. Each pass pulls at most 1,000 pages per
+  relay and refuses a page whose cursor the pass already moved past, reporting
+  a non-terminal `serverError`; the next pass resumes from the stored cursor.
+  Before this, a relay that cycled or kept minting cursors made `sync()` drain
+  forever. TypeScript, Swift and Kotlin. (#19)
+- Kotlin engine: boot could start before the constructor finished, fail on an
+  unassigned property and never begin the first sync, leaving the engine in
+  its initial state. Boot now starts after construction completes. (#18)
 - Snapshot export reads rows and delivery metadata in one transaction, so a
   backup describes a single committed state. (#8)
 

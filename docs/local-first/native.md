@@ -74,6 +74,7 @@ This is the state of `main`; "No" means the API does not exist in that engine.
 | Non-relay transport | No | `CloudKitTransport` ([iCloud](./icloud.md)) | No |
 | Retain a payload's unknown columns and fill them after an upgrade | Yes | No: unknown columns are dropped | No: unknown columns are dropped |
 | Encrypted DB export/import in the engine | `exportDatabase` / `importDatabase` | No | No: `SnapshotCrypto` envelope only |
+| Re-key to a new owner, keeping local data | `rekeyAppOwner` / `closePreviousAppOwner` | No | No |
 | Encrypted blobs | Protocol primitives only (`encryptBlob`, `decryptBlob`); the app uploads and downloads chunks | No | No |
 | Local tombstone purge (only in a database that never used a relay; tombstones are retained in a synced database on every engine) | `purgeDeleted`, `purgeRows` | `purgeDeleted` | `purgeDeleted` |
 | Relay stream-compaction queue (`_sync_purge`) | Yes (drains entries from older versions) | No | No |
