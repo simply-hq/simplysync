@@ -176,7 +176,7 @@ node verify/gen-xcodeproj.mjs
   into `Decodable` rows, not a Kysely builder.
 - Last-writer-wins per row (HLC); delete is a soft delete (`isDeleted`).
 - **Blobs** are kit-level and caller-managed: `Blob.encrypt` / `Blob.decrypt` and
-  `RelayClient.putBlob` / `hasBlob` / `getBlob`.
+  a `BlobStore` (`RelayClient`, or `CloudKitBlobStore` for iCloud).
 - **Backup files:** `exportDatabase` / `importDatabase` write and read the
   TypeScript snapshot format, proven both ways by `SnapshotTests` (TypeScript
   fixtures from `verify/gen-snapshot-fixtures.ts`) and the engine's

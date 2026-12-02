@@ -29,6 +29,21 @@ public struct EncryptedBlob {
     public let chunks: [(hash: String, bytes: Data)]
 }
 
+/// Where an owner's stored chunks (`nonce ‖ ciphertext`) are parked, keyed by
+/// `BlobChunkRef.hash`: a relay's `/v1/blobs` (`RelayClient`) or iCloud
+/// (`CloudKitBlobStore`). Stores dedupe by hash, so re-putting is harmless, and
+/// only ever see ciphertext. Callers verify chunks with `Blob.decryptChunk`.
+public protocol BlobStore {
+    func hasBlob(_ hash: String) async throws -> Bool
+    func putBlob(_ hash: String, _ bytes: Data) async throws
+    /// nil when the store has no chunk under `hash`.
+    func getBlob(_ hash: String) async throws -> Data?
+}
+
+// Declared here, not in RelayClient.swift: the TodoList demo project compiles
+// RelayClient.swift without this file.
+extension RelayClient: BlobStore {}
+
 public enum BlobError: Error, Equatable {
     case badChunkSize, ownerMismatch, noChunk(Int), chunkHashMismatch,
          chunkCountMismatch, sizeMismatch, integrity

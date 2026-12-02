@@ -491,7 +491,11 @@ phrase without typing it.
 - **`LiveQuery` / `ObservableObject`, not hooks.** SwiftUI observes `LiveQuery.rows`
   and `engine.syncState` instead of `useQuery` / `useSyncState`.
 - **Blobs are kit-level, caller-managed** (as in TypeScript): `Blob.encrypt` /
-  `decryptChunk` / `decrypt` and `RelayClient.putBlob` / `hasBlob` / `getBlob`.
+  `decryptChunk` / `decrypt` and a `BlobStore` (`hasBlob` / `putBlob` /
+  `getBlob`): `RelayClient`, or `CloudKitBlobStore` when syncing through
+  [iCloud](./icloud.md#blobs-attachments).
+  `CloudKitTransport.blobStore(for:identity:containerIdentifier:)` picks the
+  one matching a configured transport.
   Storing the manifest, queueing uploads and caching chunks is the app's job.
 - **Not ported:** the fluent index builder. The protocol, schema, mutations, queries,
   identity, relay sync, and LWW are all here.
