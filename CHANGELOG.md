@@ -12,6 +12,10 @@ operators) observe without any code change on their side.
 
 ### Added
 
+- Swift kit: encrypted blob primitives (`Blob.encrypt`, `Blob.decryptChunk`,
+  `Blob.decrypt`) and `RelayClient.putBlob` / `hasBlob` / `getBlob`, byte
+  compatible with the TypeScript `encryptBlob` format. Kit-level and
+  caller-managed, as in TypeScript; Kotlin has no blob support. (#9)
 - `createIdFromString(input)` derives a stable row id from a string (SHA-256,
   first 16 bytes, base64url, the same shape as `createId`), so two devices
   doing the same follow-up work write one row instead of two. It is async.

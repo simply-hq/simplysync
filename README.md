@@ -179,7 +179,7 @@ feature parity above that:
 | Keep unknown columns across an app upgrade | Yes | No | No |
 | Encrypted database export/import | Yes | No | Crypto only |
 | Re-key to a new recovery phrase, keeping local data | Yes | No | No |
-| Encrypted blobs | Low-level primitives | No | No |
+| Encrypted blobs | Low-level primitives | Low-level primitives | No |
 | Sync log, deterministic ids | Yes | No | No |
 
 The [native client guide](docs/local-first/native.md#feature-support-by-engine)

@@ -171,7 +171,9 @@ node verify/gen-xcodeproj.mjs
   core `_sync_*` tables (`outbox`, `seen`, `deferred`, `meta`) as `@simplysync/engine` — but queries are **raw SQL** decoded
   into `Decodable` rows, not a Kysely builder.
 - Last-writer-wins per row (HLC); delete is a soft delete (`isDeleted`).
-- **Not ported:** binary blobs, the encrypted DB export/import (snapshot) format,
-  and the fluent index builder.
+- **Blobs** are kit-level and caller-managed: `Blob.encrypt` / `Blob.decrypt` and
+  `RelayClient.putBlob` / `hasBlob` / `getBlob`.
+- **Not ported:** the encrypted DB export/import (snapshot) format and the
+  fluent index builder.
 - Column names in row `value`s should be lowercase-ASCII so canonical-JSON key
   ordering matches JS code-unit order (see `CanonicalJSON.swift`).
