@@ -366,6 +366,165 @@ final class Store {
     func readRow(_ table: String, id: String) -> SQLiteRow? {
         try? driver?.select("select * from \"\(table)\" where id = ?", [.text(id)]).first
     }
+
+    static func rowToJson(_ row: SQLiteRow) -> [String: JSONValue] {
+        var out: [String: JSONValue] = [:]
+        for (k, v) in row {
+            switch v {
+            case .text(let s): out[k] = .string(s)
+            case .integer(let n): out[k] = .int(Int(n))
+            case .real(let d): out[k] = .double(d)
+            case .null: out[k] = .null
+            case .blob: out[k] = .null
+            }
+        }
+        return out
+    }
+
+    // MARK: - Snapshot (exportDatabase / importDatabase)
+
+    /// What a snapshot carries between devices, as in TypeScript: the owner's
+    /// data (`hlc:*`, `cursor:*`, `epoch:*`, `relay:history`, …) but never this
+    /// device's delivery state. `push:`/`backfill:` say what this outbox
+    /// delivered, and the outbox is not in the file: carrying them would make
+    /// the importer skip re-seeding rows the exporter never sent. The re-key
+    /// carry marker is likewise about this device's deferred table, which a
+    /// snapshot does not carry either.
+    static func isPortableMetaKey(_ key: String) -> Bool {
+        !key.hasPrefix("push:") && !key.hasPrefix("backfill:") && key != carryDeferredKey
+    }
+
+    /// Every row of every schema table (tombstones and system columns
+    /// included) and the portable metadata, read in one transaction so the
+    /// rows and cursors describe a single committed version even while another
+    /// connection writes.
+    func exportSnapshot() throws -> (tables: JSONValue, meta: JSONValue) {
+        guard let driver else { throw EngineError.databaseNotReady }
+        var tables: [String: JSONValue] = [:]
+        var meta: [String: JSONValue] = [:]
+        try driver.transaction {
+            for table in schema.tableNames {
+                tables[table] = .array(try driver.select("select * from \"\(table)\"")
+                    .map { .object(Self.rowToJson($0)) })
+            }
+            for row in try driver.select("select key, value from \"\(Self.metaTable)\"") {
+                guard case .text(let key)? = row["key"], case .text(let value)? = row["value"],
+                      Self.isPortableMetaKey(key) else { continue }
+                meta[key] = .string(value)
+            }
+        }
+        return (.object(tables), .object(meta))
+    }
+
+    /// Every known row must project cleanly onto this schema, carry the system
+    /// columns, and have a unique id — checked before the import touches secure
+    /// storage or SQLite. Tables this build does not know stay opaque here and
+    /// are skipped on write, as in TypeScript.
+    func validateSnapshot(_ snapshot: DbSnapshot) throws {
+        for (table, rows) in snapshot.tables where schema.has(table) {
+            var seen = Set<String>()
+            for row in rows {
+                let projected = projectRemoteRow(table, row)
+                if let error = projected.error { throw EngineError.importRefused(error) }
+                for name in ["id", "createdAt", "updatedAt", "isDeleted"] where projected.row[name] == nil {
+                    throw EngineError.importRefused("Backup row \(table) is missing \(name).")
+                }
+                if case .string(let id)? = projected.row["id"], !seen.insert(id).inserted {
+                    throw EngineError.importRefused("Backup table \(table) contains duplicate id \(id).")
+                }
+            }
+        }
+    }
+
+    /// Replace the database with a validated snapshot in one transaction: wipe
+    /// the app tables and all four internal tables, write each known row
+    /// verbatim (its `updatedAt` HLC kept, unknown columns dropped), then the
+    /// portable metadata. The outbox, seen set and deferred events start empty
+    /// and no relay has `push:`/`backfill:` state, so the next pass re-seeds
+    /// every relay from these rows. Identity is the caller's.
+    func importSnapshot(_ snapshot: DbSnapshot) throws {
+        guard let driver else { throw EngineError.databaseNotReady }
+        try driver.transaction {
+            for table in schema.tableNames + [Self.outboxTable, Self.seenTable, Self.deferredTable, Self.metaTable] {
+                try driver.exec("delete from \"\(table)\"")
+            }
+            for (table, rows) in snapshot.tables where schema.has(table) {
+                for row in rows {
+                    let projected = projectRemoteRow(table, row)
+                    if let error = projected.error { throw EngineError.importRefused(error) }
+                    try writeRow(table, projected.row)
+                }
+            }
+            // As switchOwner does after its wipe: an app's one-time legacy
+            // import must not run again over restored data.
+            var meta = snapshot.meta.filter { Self.isPortableMetaKey($0.key) }
+            meta["legacyImported"] = "3"
+            for (key, value) in meta {
+                try driver.exec(
+                    "insert or replace into \"\(Self.metaTable)\" (key, value) values (?, ?)",
+                    [.text(key), .text(value)])
+            }
+        }
+    }
+}
+
+/// The decrypted body of an `EncryptedEnvelopeV1` — the TypeScript `DbSnapshot`
+/// shape: `format`, `version`, `exportedAt`, the recovery credential
+/// (`recoveryKey`, plus the legacy `mnemonic` for phrase owners), `tables`
+/// (rows as JSON objects) and `meta` (string values).
+struct DbSnapshot {
+    let recoveryKey: String?
+    let mnemonic: String?
+    let tables: [String: [[String: JSONValue]]]
+    let meta: [String: String]
+
+    /// Parse and shape-check (TypeScript `isDbSnapshot` plus the shape half of
+    /// `validateSnapshot`).
+    init(json: String) throws {
+        guard let parsed = try? JSONSerialization.jsonObject(with: Data(json.utf8)) else {
+            throw SnapshotCryptoError.invalidEnvelope // "Backup contents are corrupted."
+        }
+        guard case .object(let body) = JSONValue.from(parsed),
+              case .string(SnapshotCrypto.format)? = body["format"],
+              case .int(SnapshotCrypto.version)? = body["version"],
+              case .string? = body["exportedAt"],
+              case .object(let tables)? = body["tables"],
+              case .object(let meta)? = body["meta"] else {
+            throw SnapshotCryptoError.invalidEnvelope // "Backup contents are not recognized."
+        }
+        func credential(_ name: String) throws -> String? {
+            switch body[name] {
+            case nil: return nil
+            case .string(let value)?: return value
+            default: throw SnapshotCryptoError.invalidEnvelope
+            }
+        }
+        recoveryKey = try credential("recoveryKey")
+        mnemonic = try credential("mnemonic")
+        guard recoveryKey != nil || mnemonic != nil else { throw SnapshotCryptoError.invalidEnvelope }
+
+        var metaValues: [String: String] = [:]
+        for (key, value) in meta {
+            guard case .string(let text) = value else {
+                throw EngineError.importRefused("Backup metadata \(key) must be a string.")
+            }
+            metaValues[key] = text
+        }
+        var tableRows: [String: [[String: JSONValue]]] = [:]
+        for (table, value) in tables {
+            guard case .array(let rows) = value else {
+                throw EngineError.importRefused("Backup table \(table) must contain an array of rows.")
+            }
+            tableRows[table] = try rows.map { row in
+                guard case .object(let fields) = row else {
+                    throw EngineError.importRefused("Backup table \(table) contains a malformed row.")
+                }
+                return fields
+            }
+        }
+        self.meta = metaValues
+        self.tables = tableRows
+    }
 }
 
 /// The hybrid logical clock — the Swift port of the engine's clock. Persists its

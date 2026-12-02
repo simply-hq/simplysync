@@ -15,9 +15,13 @@ public enum EngineError: Error, CustomStringConvertible {
     case ownerClosed
     /// `rekeyAppOwner` refused; nothing was changed. The payload says why.
     case rekeyRefused(String)
+    /// `importDatabase` refused; nothing was changed. The payload says why.
+    case importRefused(String)
 
     public var description: String {
         switch self {
+        case .importRefused(let reason):
+            return reason
         case .noBackup:
             return "No backup found for this recovery phrase (the relay is empty or unreachable). Nothing was changed. Use force to switch to a new owner."
         case .ownerClosed:
@@ -58,6 +62,13 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
     private let lock = NSRecursiveLock()
 
     private var identity: Identity?
+    /// Bumped whenever the local data is replaced under an owner (snapshot
+    /// import, restore). A sync pass compares it, not just the owner id, before
+    /// recording anything: importing the same owner's backup keeps the owner id
+    /// but empties the outbox, and a push that was in flight must not then
+    /// write a `push:` cursor that vouches for a relay as already seeded. (The
+    /// TypeScript engine gets this from comparing identity objects.)
+    private var ownerGeneration = 0
     private var clock: Clock?
     private var deviceId = "local"
     private var appOwnerValue: AppOwner?
@@ -448,6 +459,12 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
         }
     }
 
+    /// Whether a pass that snapshotted `identity` at `generation` may still
+    /// write. Caller holds the lock.
+    private func isCurrent(_ snapshot: Identity, _ generation: Int) -> Bool {
+        identity?.ownerId == snapshot.ownerId && ownerGeneration == generation
+    }
+
     /// The stored retiring credential, if it still derives. Caller holds the lock.
     private func retiringIdentity() -> Identity? {
         deps.secureStorage.getItem(retiringKey).flatMap { try? IdentityDeriver.derive(from: $0) }
@@ -492,11 +509,179 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
             store.wipeLocalData()
             store.setMeta("legacyImported", "3")
             self.identity = identity
+            ownerGeneration += 1
             self.appOwnerValue = AppOwner(
                 id: identity.ownerId, recoveryKey: identity.recoveryKey,
                 writeKey: identity.relayAuth, mnemonic: identity.mnemonic)
             clock?.seedFromMeta()
             cache.refreshAll()
+        }
+    }
+
+    // MARK: - Backup file
+
+    /// Build the encrypted, portable backup a user carries to a new main
+    /// device without a relay: every app table (tombstones and system columns
+    /// included), the recovery credential and the sync cursors — the
+    /// `exportDatabase` analog, byte compatible with the TypeScript format.
+    /// Encode the result with `JSONEncoder` for the file; file I/O is yours.
+    ///
+    /// By default the file is keyed by the owner's recovery credential, so
+    /// restoring needs nothing new. A non-empty `passphrase` protects it with a
+    /// separate secret instead (PBKDF2-SHA256, 600,000 iterations), one that
+    /// survives losing the recovery key.
+    public func exportDatabase(passphrase: String? = nil) async throws -> EncryptedEnvelopeV1 {
+        await bootTask.value
+        let (owner, json): (AppOwner, String) = try lock.withLock {
+            guard let owner = appOwnerValue else { throw EngineError.identityNotReady }
+            let data = try store.exportSnapshot()
+            var body: [String: JSONValue] = [
+                "format": .string(SnapshotCrypto.format),
+                "version": .int(SnapshotCrypto.version),
+                "exportedAt": .string(Self.isoNow()),
+                "recoveryKey": .string(owner.recoveryKey),
+                "tables": data.tables,
+                "meta": data.meta,
+            ]
+            // Phrase owners keep the legacy field so older engines can import.
+            if let mnemonic = owner.mnemonic { body["mnemonic"] = .string(mnemonic) }
+            return (owner, JSONValue.object(body).canonical())
+        }
+        // The KDF and the cipher run outside the lock: 600k PBKDF2 rounds must
+        // not stall writes or a sync pass.
+        if let passphrase, !passphrase.isEmpty {
+            return try SnapshotCrypto.encryptStringWithPassphrase(passphrase, json)
+        }
+        return try SnapshotCrypto.encryptStringWithKey(
+            SnapshotCrypto.deriveBackupKey(from: owner.recoveryKey), json, ownerId: owner.id)
+    }
+
+    /// `importDatabase` for the file's JSON text.
+    public func importDatabase(_ json: String, recoveryKey: String? = nil,
+                               passphrase: String? = nil) async throws {
+        guard let envelope = try? JSONDecoder().decode(EncryptedEnvelopeV1.self, from: Data(json.utf8)) else {
+            throw SnapshotCryptoError.invalidEnvelope
+        }
+        try await importDatabase(envelope, recoveryKey: recoveryKey, passphrase: passphrase)
+    }
+
+    /// Restore a file from `exportDatabase` (this engine's or another's):
+    /// decrypt, adopt the backup's owner, and REPLACE all local data — the
+    /// `importDatabase` analog. The file proves ownership, so no relay is
+    /// consulted. Afterwards every configured relay is re-seeded from the
+    /// restored rows, and `reloadApp` runs.
+    ///
+    /// A recovery-keyed file needs `recoveryKey` (defaults to this device's
+    /// credential); a passphrase file needs `passphrase`. Everything is checked
+    /// before anything changes: a wrong secret or tampered file throws
+    /// `SnapshotCryptoError`, any other refusal `EngineError.importRefused`.
+    ///
+    /// Under `externalAppOwner` the app owns the credential, so only a backup of
+    /// that same owner imports, and secure storage is left alone.
+    public func importDatabase(_ envelope: EncryptedEnvelopeV1, recoveryKey: String? = nil,
+                               passphrase: String? = nil) async throws {
+        await bootTask.value
+        guard envelope.isValid else { throw SnapshotCryptoError.invalidEnvelope }
+        let json: String
+        if envelope.keying == "passphrase" {
+            guard let passphrase, !passphrase.isEmpty else {
+                throw EngineError.importRefused("This backup is passphrase-protected.")
+            }
+            json = try SnapshotCrypto.decryptStringWithPassphrase(passphrase, envelope)
+        } else {
+            guard let secret = recoveryKey ?? lock.withLock({ appOwnerValue?.recoveryKey }) else {
+                throw EngineError.importRefused("This backup needs its recovery key or phrase to restore.")
+            }
+            guard let derived = try? IdentityDeriver.derive(from: secret) else {
+                throw EngineError.importRefused("Invalid recovery key or phrase.")
+            }
+            // Fail a wrong credential before decrypting, with a clearer message.
+            guard derived.ownerId == envelope.ownerId else {
+                throw EngineError.importRefused("This backup belongs to a different recovery key or phrase.")
+            }
+            json = try SnapshotCrypto.decryptStringWithKey(
+                SnapshotCrypto.deriveBackupKey(from: derived.recoveryKey), envelope)
+        }
+        try restoreSnapshot(DbSnapshot(json: json))
+    }
+
+    private func restoreSnapshot(_ snapshot: DbSnapshot) throws {
+        let invalid = EngineError.importRefused("Backup contains an invalid recovery key or phrase.")
+        guard let secret = snapshot.recoveryKey ?? snapshot.mnemonic,
+              let derived = try? IdentityDeriver.derive(from: secret) else { throw invalid }
+        // Phrase-backed snapshots carry both fields so older engines can read
+        // them; a file where they disagree cannot say whose data it is.
+        if snapshot.recoveryKey != nil, let legacy = snapshot.mnemonic {
+            guard let legacyIdentity = try? IdentityDeriver.derive(from: legacy) else { throw invalid }
+            if legacyIdentity.ownerId != derived.ownerId {
+                throw EngineError.importRefused("Backup contains conflicting recovery credentials.")
+            }
+        }
+        // Secure storage is not part of the SQLite transaction, so every row is
+        // checked before either changes.
+        try store.validateSnapshot(snapshot)
+
+        // Keychain calls are synchronous, so the whole swap runs in one hold of
+        // the engine lock: no write or sync pass interleaves with it.
+        try lock.withLock {
+            guard store.driver != nil else { throw EngineError.databaseNotReady }
+            if config.externalAppOwner == nil {
+                try replaceCredentialThenDatabase(derived.recoveryKey, snapshot)
+            } else {
+                // The next boot reads the app's credential, not secure storage:
+                // any other owner would boot over these rows and re-seed them
+                // to its own relays.
+                guard derived.ownerId == identity?.ownerId else {
+                    throw EngineError.importRefused(
+                        "This app supplies its own owner (externalAppOwner); only a backup of that owner can be imported. Nothing was changed.")
+                }
+                try store.importSnapshot(snapshot)
+            }
+            // The clock reseeds from the restored mark, but never below this
+            // session's: its device id is unchanged, so a lower mark could mint
+            // an event id it already pushed, which relays would dedupe away.
+            let previousMark = clock.map { HLC.make(deviceId: $0.deviceId, millis: $0.time, counter: $0.counter) }
+            identity = derived
+            appOwnerValue = AppOwner(
+                id: derived.ownerId, recoveryKey: derived.recoveryKey,
+                writeKey: derived.relayAuth, mnemonic: derived.mnemonic)
+            ownerGeneration += 1
+            clock?.seedFromMeta()
+            if let previousMark { clock?.observe(previousMark) }
+            cache.refreshAll()
+        }
+        if !lock.withLock({ transports }).isEmpty { Task { await self.sync() } }
+        deps.reloadApp?()
+    }
+
+    /// Credential first, then the database, with the credential put back if
+    /// the replacement fails. A crash between the two still boots the backup's
+    /// owner over the previous rows until the import is re-run; the reverse
+    /// order would boot the previous owner over the imported rows and, with no
+    /// `push:`/`backfill:` state, re-seed them to that owner's relays. Caller
+    /// holds the lock.
+    private func replaceCredentialThenDatabase(_ recoveryKey: String, _ snapshot: DbSnapshot) throws {
+        let storage = deps.secureStorage
+        let previous = storage.getItem(mnemonicKey)
+        func putBack() -> Bool {
+            if let previous { storage.setItem(mnemonicKey, previous) } else { storage.removeItem(mnemonicKey) }
+            return storage.getItem(mnemonicKey) == previous
+        }
+        // `SecureStorage` reports no failures (a locked Keychain fails
+        // silently), so each write is read back.
+        storage.setItem(mnemonicKey, recoveryKey)
+        guard storage.getItem(mnemonicKey) == recoveryKey else {
+            _ = putBack()
+            throw EngineError.importRefused("The recovery key could not be saved to secure storage. Nothing was changed.")
+        }
+        do {
+            try store.importSnapshot(snapshot)
+        } catch {
+            guard putBack() else {
+                throw EngineError.importRefused(
+                    "Snapshot restore failed and the previous recovery credential could not be restored (restore error: \(describe(error))).")
+            }
+            throw error
         }
     }
 
@@ -623,7 +808,7 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
         let existing = mode == .insert ? nil : store.readRow(table, id: id)
         if mode == .update, existing == nil { return (nil, "Row not found: \(id)") }
 
-        var merged: [String: JSONValue] = existing.map(Self.rowToJson) ?? [:]
+        var merged: [String: JSONValue] = existing.map(Store.rowToJson) ?? [:]
         var coerceInput = values
         coerceInput["id"] = .string(id)
         let (coerced, error) = store.coerceValues(table, coerceInput)
@@ -966,9 +1151,9 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
         lock.withLock {
             if !replayed.isEmpty { cache.refreshQueries(replayed) }
         }
-        let (snapIdentity, bases): (Identity?, [String]) = lock.withLock {
-            guard let id = identity, !transports.isEmpty else { return (nil, []) }
-            return (id, transports.map { Self.normalizeBase($0.url) })
+        let (snapIdentity, generation, bases): (Identity?, Int, [String]) = lock.withLock {
+            guard let id = identity, !transports.isEmpty else { return (nil, 0, []) }
+            return (id, ownerGeneration, transports.map { Self.normalizeBase($0.url) })
         }
         guard let identity = snapIdentity, !bases.isEmpty else { return }
         setSyncState(.syncing)
@@ -985,7 +1170,7 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
                 // this sync pass so `.synced` never means "up to 1000 pushed."
                 var pushed = 0
                 while true {
-                    let batch = try await pushOutbox(base: base, identity: identity)
+                    let batch = try await pushOutbox(base: base, identity: identity, generation: generation)
                     pushed += batch
                     if batch < 1000 { break }
                 }
@@ -1005,6 +1190,7 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
                 for _ in 0..<maxPullPagesPerPass {
                     let before = lock.withLock { store.getMeta(cursorKey) ?? "" }
                     let page = try await pullAndApply(base: base, identity: identity,
+                                                      generation: generation,
                                                       visitedCursors: visitedCursors)
                     changed.formUnion(page.changed)
                     let after = lock.withLock { store.getMeta(cursorKey) ?? "" }
@@ -1071,7 +1257,7 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
         return ("unreachable", nil, describe(error))
     }
 
-    private func pushOutbox(base: String, identity: Identity) async throws -> Int {
+    private func pushOutbox(base: String, identity: Identity, generation: Int) async throws -> Int {
         // Per-relay push cursor (parity with the TS/Kotlin engines) so EVERY configured
         // relay receives a full copy of this device's events (write redundancy), not just
         // the first one contacted. A single global "pushed_at is null" filter let the first
@@ -1083,7 +1269,7 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
             // A re-key swapped the owner after this pass took its snapshot: the
             // outbox now holds the new owner's envelopes, which the old owner's
             // relay account would refuse. The pass the swap queued sends them.
-            guard self.identity?.ownerId == identity.ownerId else { return [] }
+            guard isCurrent(identity, generation) else { return [] }
             let after = store.getMeta(cursorKey) ?? ""
             guard let rows = try? store.driver?.select(
                 "select event_id, envelope_json from \"\(Store.outboxTable)\" where event_id > ? order by event_id asc limit 1000",
@@ -1108,8 +1294,9 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
             // The owner changed while this request was in flight (restore/reset
             // wiped the outbox). Recording delivery now would write the OLD
             // owner's push cursor into the NEW owner's metadata, which skips
-            // its first backfill.
-            guard self.identity?.ownerId == identity.ownerId else { return }
+            // its first backfill. A snapshot import of the same owner emptied
+            // the outbox just the same, hence the generation.
+            guard isCurrent(identity, generation) else { return }
             for item in pending {
                 // `pushed_at` marks "reached at least one relay" — keep the earliest via coalesce.
                 try? store.driver?.exec(
@@ -1145,7 +1332,7 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
                     guard case .text(let rowId)? = dbRow["id"],
                           case .text(let hlc)? = dbRow["updatedAt"],
                           HLC.parse(hlc) != nil else { continue }
-                    let value = Self.rowToJson(dbRow)
+                    let value = Store.rowToJson(dbRow)
                     enqueue(table: table, rowId: rowId, hlc: hlc, value: value)
                 }
             }
@@ -1167,7 +1354,7 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
         store.deleteMeta(Store.carryDeferredKey)
     }
 
-    private func pullAndApply(base: String, identity: Identity,
+    private func pullAndApply(base: String, identity: Identity, generation: Int,
                               visitedCursors: Set<String> = []) async throws -> PullPage {
         let cursorKey = "cursor:\(base)"
         let after = lock.withLock { store.getMeta(cursorKey) ?? "" }
@@ -1224,8 +1411,9 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
             // the previous owner: applying it would leak that owner's rows into
             // the new owner's database, and recording its cursor would make the
             // new owner's first pull skip everything below it. Drop the page; the
-            // pass the switch queued re-pulls under the new owner.
-            guard self.identity?.ownerId == identity.ownerId else {
+            // pass the switch queued re-pulls under the new owner. An import
+            // of the same owner's snapshot replaced the rows and cursor too.
+            guard isCurrent(identity, generation) else {
                 return PullPage(changed: [], pulled: 0)
             }
             var changed = Set<String>()
@@ -1589,20 +1777,6 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
     // MARK: - Helpers
 
     private func createId() -> String { Base64URL.encode(Crypto.randomBytes(16)) }
-
-    private static func rowToJson(_ row: SQLiteRow) -> [String: JSONValue] {
-        var out: [String: JSONValue] = [:]
-        for (k, v) in row {
-            switch v {
-            case .text(let s): out[k] = .string(s)
-            case .integer(let n): out[k] = .int(Int(n))
-            case .real(let d): out[k] = .double(d)
-            case .null: out[k] = .null
-            case .blob: out[k] = .null
-            }
-        }
-        return out
-    }
 
     private static func normalizeBase(_ url: String) -> String {
         var s = url
