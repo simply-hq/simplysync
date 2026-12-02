@@ -32,6 +32,32 @@ data class AppOwner(
     val mnemonic: String?,
 )
 
+/**
+ * One relay's answer to closing a re-keyed-away owner — the Kotlin port of
+ * `OwnerCloseResult`. `message` says how a [Outcome.FAILED] close failed.
+ */
+data class OwnerCloseResult(val url: String, val outcome: Outcome, val message: String? = null) {
+    enum class Outcome {
+        /** The relay deleted the old owner's data (or had already closed it: `410`). */
+        CLOSED,
+        /** The relay never held the old owner, or predates the close endpoint. Nothing to retry. */
+        NOT_FOUND,
+        /** Not attempted: this relay has not accepted the new owner's copy yet (unreachable or still uploading). */
+        PENDING,
+        /** The close request itself failed. */
+        FAILED,
+    }
+}
+
+/** The outcome of [SyncEngine.rekeyAppOwner] — the Kotlin port of `RekeyResult`. */
+data class RekeyResult(
+    /** The new owner. Its `recoveryKey` is now the only credential. */
+    val owner: AppOwner,
+    val previousOwnerId: String,
+    /** One entry per configured relay; empty when `closeOldOwner` is false. */
+    val closed: List<OwnerCloseResult>,
+)
+
 /** A relay endpoint — the Kotlin port of `Transport`. */
 data class Transport(val url: String, val type: String = "Http")
 

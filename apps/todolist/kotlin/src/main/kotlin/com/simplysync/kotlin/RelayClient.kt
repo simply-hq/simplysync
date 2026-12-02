@@ -11,10 +11,10 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 
 /**
- * Talks to the simplysync relay's `/v1/events` and `/v1/blobs/:hash`
- * endpoints. The relay only ever sees opaque ciphertext — this client
- * uploads/downloads `SyncEnvelope`s and encrypted blob chunks and
- * authenticates with the owner's `relayAuth` as a bearer token.
+ * Talks to the simplysync relay's `/v1/events`, `/v1/owner/close` and
+ * `/v1/blobs/:hash` endpoints. The relay only ever sees opaque ciphertext —
+ * this client uploads/downloads `SyncEnvelope`s and encrypted blob chunks
+ * and authenticates with the owner's `relayAuth` as a bearer token.
  */
 /** Public boundary mirrored by app-owned native ports; HTTP construction remains internal. */
 interface RelayTransport {
@@ -22,6 +22,15 @@ interface RelayTransport {
     suspend fun pull(after: String): RelayClient.PullResult
     suspend fun status(): RelayClient.StatusResponse
     suspend fun health(): RelayClient.HealthResponse
+
+    /**
+     * POST /v1/owner/close — delete this owner's events and blobs on the relay
+     * and refuse it from then on (`410`). Throws [RelayClient.RelayException]
+     * on non-2xx. The default throws, so a transport that predates re-keying
+     * reports the close as failed and it is retried, never assumed done.
+     */
+    suspend fun closeOwner(): Unit =
+        throw UnsupportedOperationException("This relay transport cannot close an owner.")
 }
 
 /**
@@ -165,6 +174,19 @@ class RelayClient(
         }
     }
 
+    override suspend fun closeOwner(): Unit = withContext(Dispatchers.IO) {
+        val payload = json.encodeToString(CloseBody.serializer(), CloseBody(ownerId))
+        val request = Request.Builder()
+            .url("$base/v1/owner/close")
+            .header("Authorization", "Bearer $relayAuth")
+            .post(payload.toRequestBody(JSON_MEDIA))
+            .build()
+        client.newCall(request).execute().use { response ->
+            val body = response.body?.string().orEmpty()
+            if (!response.isSuccessful) throw RelayException(response.code, body)
+        }
+    }
+
     /** HEAD /v1/blobs/:hash — whether the relay already holds this chunk. */
     suspend fun hasBlob(hash: String): Boolean = withContext(Dispatchers.IO) {
         client.newCall(blobRequest(hash).head().build()).execute().use { response ->
@@ -202,6 +224,9 @@ class RelayClient(
             .build()
         return Request.Builder().url(url).header("Authorization", "Bearer $relayAuth")
     }
+
+    @Serializable
+    private data class CloseBody(val ownerId: String)
 
     companion object {
         private val OCTET_MEDIA = "application/octet-stream".toMediaType()

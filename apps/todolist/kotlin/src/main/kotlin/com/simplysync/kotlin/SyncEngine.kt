@@ -51,6 +51,9 @@ class SyncEngine(
     private val json = Json { ignoreUnknownKeys = true; explicitNulls = false }
 
     private var identity: Identity? = null
+    // The mnemonic profile [identity] was derived with (SIMPLYSYNC_V1 for an
+    // `sf1_` key). Re-key derives a new phrase with it; see rekeyAppOwner.
+    private var identityProfile = MnemonicIdentityProfile.SIMPLYSYNC_V1
     private var clock: HlcClock? = null
     private var deviceId = "local"
     private var appOwnerValue: AppOwner? = null
@@ -94,6 +97,9 @@ class SyncEngine(
 
     private val mnemonicKey = "${config.name}:mnemonic"
     private val mnemonicProfileKey = "${config.name}:mnemonicIdentityProfile"
+    // The credential of an owner this device re-keyed away from, kept only
+    // until every configured relay has closed it (rekeyAppOwner).
+    private val retiringKey = "${config.name}:retiringOwner"
     private val liveFlows = HashMap<String, MutableStateFlow<List<Any?>>>()
 
     // Created unstarted and started from the `init` block at the very end of
@@ -129,6 +135,9 @@ class SyncEngine(
             if (transports.isNotEmpty()) {
                 scope.launch { sync() }
                 startPolling()
+                // Finish a re-key's close that a crash or an unreachable relay
+                // left pending. Boot always syncs here, so this always runs.
+                scope.launch { runCatching { closePreviousAppOwner() } }
             }
         } catch (e: Exception) {
             setError(describe(e))
@@ -165,6 +174,7 @@ class SyncEngine(
         val device = Base64Url.encode(Crypto.randomBytes(8))
         lock.withLock {
             identity = derived
+            identityProfile = profile
             deviceId = device
             clock = HlcClock(device)
             appOwnerValue = AppOwner(derived.ownerId, derived.recoveryKey, derived.relayAuth, derived.mnemonic)
@@ -369,6 +379,182 @@ class SyncEngine(
         deps.reloadApp?.invoke()
     }
 
+    /**
+     * Move this device's data to a NEW owner — the response to a leaked recovery
+     * phrase, and the `rekeyAppOwner` analog. Unlike reset/restore, every local
+     * row and tombstone is kept: the engine adopts the new credential, forgets
+     * the old owner's delivery state, and re-seeds every configured relay with
+     * the current rows under the new owner. Unsent edits are rows, so they
+     * travel too. Nothing reloads; [appOwner] returns the new owner afterwards.
+     *
+     * [recoveryKey] supplies the new credential; by default a fresh 12-word
+     * phrase is minted. A phrase is derived with the profile the current owner
+     * uses (or the configured [SyncEngineConfig.mnemonicIdentityProfile]), so an
+     * owner on the legacy Evolu profile moves to a new legacy-profile phrase.
+     * The returned `owner.recoveryKey` is the only credential from now on —
+     * show it to the user.
+     *
+     * With [closeOldOwner] the old owner is then closed (`POST /v1/owner/close`)
+     * on each relay that has accepted the new owner's copy, and `closed`
+     * reports each relay. A relay that is unreachable or has not caught up is
+     * reported PENDING (FAILED if the close request itself failed) and the old
+     * credential stays in secure storage until [closePreviousAppOwner] — also
+     * run at boot — closes it everywhere. Devices still on the old credential
+     * get `410` after the close; restore the new credential there.
+     *
+     * Refuses with [EngineException], changing nothing, when `externalAppOwner`
+     * supplies the identity, when the new credential is the current one, when
+     * an earlier re-key's close is still pending, or when a legacy-profile
+     * phrase would move to an `sf1_` key while closing the old owner (the old
+     * phrase could then no longer be derived to close it).
+     */
+    suspend fun rekeyAppOwner(recoveryKey: String? = null, closeOldOwner: Boolean = true): RekeyResult {
+        bootJob.join()
+        val (previous, previousProfile) = lock.withLock { identity to identityProfile }
+        if (previous == null) throw EngineException("The recovery key isn't ready yet. Try again in a moment.")
+        if (config.externalAppOwner != null) {
+            // The next boot would read the app's credential, not the one stored here.
+            throw EngineException(
+                "This app supplies its own owner (externalAppOwner); re-key it there. Nothing was changed.",
+            )
+        }
+        // Keeping the profile is what keeps the stored profile marker valid for
+        // both credentials while they are swapped: a crash between the writes
+        // can never boot either phrase under the wrong derivation.
+        val profile = config.mnemonicIdentityProfile ?: previousProfile
+        val next = try {
+            IdentityDeriver.derive(recoveryKey ?: Bip39.generate(), profile)
+        } catch (e: Exception) {
+            throw EngineException("Invalid recovery key or phrase.")
+        }
+        if (next.ownerId == previous.ownerId) {
+            throw EngineException("That is the current recovery key or phrase. Nothing was changed.")
+        }
+        val nextProfile =
+            if (next.source == Identity.Source.RECOVERY_KEY) MnemonicIdentityProfile.SIMPLYSYNC_V1 else profile
+        if (closeOldOwner && config.mnemonicIdentityProfile == null && profile != nextProfile) {
+            throw EngineException(
+                "A legacy recovery phrase can only be re-keyed to a new phrase, not an sf1_ key. Nothing was changed.",
+            )
+        }
+        // Secure storage and SQLite cannot share a transaction, so the order
+        // below is what makes every crash point recover (docs/local-first/
+        // sync.md, "…my recovery phrase leaks?"):
+        //   1. retiring credential stored -> boot as the old owner; it names the
+        //      current owner, so closePreviousAppOwner drops it.
+        //   2. delivery state reset       -> boot as the old owner with every
+        //      relay re-seeded under it (deduped). The re-key did not happen.
+        //   3. new credential stored      -> boot as the new owner on an already
+        //      reset database: the backfill re-seeds it, then the close runs.
+        // All of it runs under the engine lock, which every seal, push record
+        // and pull apply also takes, so no pass interleaves with the swap; a
+        // request already in flight drops its result once the owner moved.
+        val owner = lock.withLock {
+            if (identity !== previous) throw EngineException("The owner changed during the re-key. Nothing was changed.")
+            if (closeOldOwner) {
+                // One slot: overwriting it would leave the earlier leaked owner open.
+                val pending = retiringIdentity()
+                if (pending != null && pending.ownerId != previous.ownerId) {
+                    throw EngineException(
+                        "An earlier re-key is still closing the previous owner. " +
+                            "Run closePreviousAppOwner() first. Nothing was changed.",
+                    )
+                }
+                deps.secureStorage.setItem(retiringKey, previous.recoveryKey)
+            }
+            try {
+                store.resetOwnerSyncState()
+                deps.secureStorage.setItem(mnemonicKey, next.recoveryKey)
+            } catch (e: Exception) {
+                // The reset alone is a harmless re-seed of the old owner.
+                if (closeOldOwner) runCatching { deps.secureStorage.removeItem(retiringKey) }
+                throw e
+            }
+            persistMnemonicProfile(nextProfile)
+            identityProfile = nextProfile
+            identity = next
+            AppOwner(next.ownerId, next.recoveryKey, next.relayAuth, next.mnemonic).also { appOwnerValue = it }
+        }
+        val closed = if (closeOldOwner) {
+            closePreviousAppOwner()
+        } else {
+            if (lock.withLock { transports }.isNotEmpty()) scope.launch { sync() }
+            emptyList()
+        }
+        return RekeyResult(owner, previous.ownerId, closed)
+    }
+
+    /**
+     * Finish closing the owner an earlier [rekeyAppOwner] moved away from: sync,
+     * then close it on every configured relay that holds the new owner's copy.
+     * Returns an empty list when no close is pending. The old credential is
+     * forgotten once every configured relay reports CLOSED or NOT_FOUND.
+     */
+    suspend fun closePreviousAppOwner(): List<OwnerCloseResult> {
+        bootJob.join()
+        val (current, retiring) = lock.withLock {
+            val current = identity ?: return emptyList()
+            val retiring = retiringIdentity() ?: return emptyList()
+            // A re-key that stopped before its new credential was persisted
+            // leaves the retiring credential naming the owner this device still
+            // uses (as does restoring the old phrase later). Closing that would
+            // retire live data.
+            if (retiring.ownerId == current.ownerId) {
+                deps.secureStorage.removeItem(retiringKey)
+                return emptyList()
+            }
+            current to retiring
+        }
+        // Land the re-seed first; the per-relay check below is what gates the close.
+        sync()
+        val bases = lock.withLock {
+            if (identity !== current) return emptyList()
+            transports.map { normalizeBase(it.url) }
+        }
+        val results = bases.map { base -> closeRetiringOwner(base, retiring) }
+        // With no relay configured nothing could be closed yet; keep the
+        // credential for when one is.
+        if (results.isNotEmpty() && results.all {
+                it.outcome == OwnerCloseResult.Outcome.CLOSED || it.outcome == OwnerCloseResult.Outcome.NOT_FOUND
+            }
+        ) {
+            lock.withLock {
+                if (retiringIdentity()?.ownerId == retiring.ownerId) deps.secureStorage.removeItem(retiringKey)
+            }
+        }
+        return results
+    }
+
+    private suspend fun closeRetiringOwner(base: String, retiring: Identity): OwnerCloseResult {
+        if (!lock.withLock { store.relayCaughtUp(base) }) {
+            return OwnerCloseResult(base, OwnerCloseResult.Outcome.PENDING)
+        }
+        return try {
+            RelayTransportFactory.create(base, retiring.ownerId, retiring.relayAuth).closeOwner()
+            OwnerCloseResult(base, OwnerCloseResult.Outcome.CLOSED)
+        } catch (e: RelayClient.RelayException) {
+            when (e.status) {
+                // Already closed — by an earlier attempt, or by whoever else
+                // holds the leaked token. Either way the old data is gone here.
+                410 -> OwnerCloseResult(base, OwnerCloseResult.Outcome.CLOSED)
+                404 -> OwnerCloseResult(base, OwnerCloseResult.Outcome.NOT_FOUND)
+                else -> OwnerCloseResult(base, OwnerCloseResult.Outcome.FAILED, "close failed: ${e.status}")
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            OwnerCloseResult(base, OwnerCloseResult.Outcome.FAILED, describe(e))
+        }
+    }
+
+    /** The stored credential of the owner being retired, if any. Caller holds [lock]. */
+    private fun retiringIdentity(): Identity? {
+        val secret = deps.secureStorage.getItem(retiringKey) ?: return null
+        return runCatching {
+            IdentityDeriver.derive(secret, config.mnemonicIdentityProfile ?: identityProfile)
+        }.getOrNull()
+    }
+
     /** Outbox events that have not reached any relay yet. Caller holds [lock]. */
     private fun pendingOutboxCount(): Int {
         val rows = store.driver?.select(
@@ -385,8 +571,11 @@ class SyncEngine(
      * relay and rebuild the outbox now, and flag it so a UI can say
      * "re-uploading" instead of lying.
      */
-    private fun handleWipedRelay(base: String) {
+    private fun handleWipedRelay(base: String, owner: Identity) {
         val fresh = lock.withLock {
+            // Learned under an owner this device has since left (re-key): the
+            // current owner's state for this relay is not what was lost.
+            if (identity?.ownerId != owner.ownerId) return@withLock false
             if (!reseedingRelays.add(base)) return@withLock false
             store.setMeta("cursor:$base", "")
             store.deleteMeta("push:$base")
@@ -408,6 +597,7 @@ class SyncEngine(
             store.setMeta("legacyImported", "3")
             persistMnemonicProfile(profile)
             this.identity = identity
+            identityProfile = profile
             appOwnerValue = AppOwner(identity.ownerId, identity.recoveryKey, identity.relayAuth, identity.mnemonic)
             clock?.seed(0, 0)
             cache.refreshAll()
@@ -756,12 +946,14 @@ class SyncEngine(
         rowId: String,
         hlc: String,
         value: Map<String, JsonValue>,
-    ): PreparedOutbox {
+    ): PreparedOutbox =
+        prepareOutbox(hlc, SyncPayload(config.schemaVersion, table, "upsert", rowId, hlc, value))
+
+    private fun prepareOutbox(eventId: String, payload: SyncPayload): PreparedOutbox {
         val id = identity ?: throw EngineException("Identity not ready.")
-        val payload = SyncPayload(config.schemaVersion, table, "upsert", rowId, hlc, value)
-        val envelope = Envelope.encrypt(id, hlc, deviceId, isoNow(), payload)
+        val envelope = Envelope.encrypt(id, eventId, deviceId, isoNow(), payload)
         val jsonStr = json.encodeToString(SyncEnvelope.serializer(), envelope)
-        return PreparedOutbox(hlc, jsonStr)
+        return PreparedOutbox(eventId, jsonStr)
     }
 
     private fun writeOutbox(driver: SqliteDriver, event: PreparedOutbox) {
@@ -775,9 +967,9 @@ class SyncEngine(
      * Best-effort wrapper used only when backfilling a newly-added relay. Normal
      * app mutations use prepareOutbox + writeOutbox inside their row transaction.
      */
-    private fun enqueue(table: String, rowId: String, hlc: String, value: Map<String, JsonValue>) {
+    private fun enqueue(eventId: String, payload: SyncPayload) {
         val driver = store.driver ?: return
-        val outbox = runCatching { prepareOutbox(table, rowId, hlc, value) }.getOrNull() ?: return
+        val outbox = runCatching { prepareOutbox(eventId, payload) }.getOrNull() ?: return
         runCatching { writeOutbox(driver, outbox) }
     }
 
@@ -856,6 +1048,10 @@ class SyncEngine(
         // Contact every relay so each one's health is recorded independently
         // (per-relay truth for getRelayStatuses, not collapsed to the first failure).
         for (base in bases) {
+            // A re-key swapped the owner mid-pass. The pass it queued carries on
+            // under the new owner; this one must not push the new owner's
+            // envelopes, or record anything, under the old credential.
+            if (lock.withLock { this.identity } !== id) break
             try {
                 backfillOutboxForNewRelay(base)
                 // Drain the complete local backlog before reporting Synced. A
@@ -935,6 +1131,10 @@ class SyncEngine(
         // relay dedupes by event id).
         val cursorKey = "push:$base"
         val pending = lock.withLock {
+            // After an owner switch the outbox holds envelopes sealed for the
+            // new owner; pushing them under the old credential gets the batch
+            // refused (owner mismatch) and would report a terminal failure.
+            if (this.identity?.ownerId != identity.ownerId) return@withLock emptyList()
             val after = store.getMeta(cursorKey) ?: ""
             (store.driver?.select(
                 "select event_id, envelope_json from \"${Store.OUTBOX}\" where event_id > ? order by event_id asc limit 1000",
@@ -982,6 +1182,18 @@ class SyncEngine(
             store.setMeta(marker, "1")
             return@withLock
         }
+        // Events this build keeps opaque (a newer schema's tables or columns)
+        // cannot be rebuilt from rows, so a relay being seeded — new, wiped, or
+        // re-keyed to a new owner — gets them as they are, ahead of the rows.
+        // The clock observes each id first: outbox ids double as the per-relay
+        // push high-water mark, and an id above the clock would hide the next
+        // local writes from push. One the clock refuses (too far in the future)
+        // stays local until a later backfill.
+        for ((eventId, payloadJson) in store.opaqueDeferredEvents(null, Int.MAX_VALUE)) {
+            val payload = runCatching { Envelope.decodePayload(payloadJson) }.getOrNull() ?: continue
+            if (Hlc.parse(eventId) == null || !observeHlc(eventId)) continue
+            enqueue(eventId, payload)
+        }
         for (table in schema.tableNames) {
             for (dbRow in store.driver?.select("select * from \"$table\"") ?: emptyList()) {
                 val rowId = (dbRow["id"] as? SqliteValue.Text)?.value ?: continue
@@ -991,7 +1203,13 @@ class SyncEngine(
                 // skipped here; queueing it would stall every later write behind it.
                 val hlc = (dbRow["updatedAt"] as? SqliteValue.Text)?.value
                     ?.takeIf { Hlc.parse(it) != null } ?: continue
-                enqueue(table, rowId, hlc, dbRow.mapValues { it.value.toJson() })
+                enqueue(
+                    hlc,
+                    SyncPayload(
+                        config.schemaVersion, table, "upsert", rowId, hlc,
+                        dbRow.mapValues { it.value.toJson() },
+                    ),
+                )
             }
         }
         store.setMeta(marker, "1")
@@ -1022,7 +1240,7 @@ class SyncEngine(
                 // kind: the relay didn't miss our first push, it lost the account.
                 // Repair, or the stale cursor stalls sync permanently once the
                 // relay's seq counter restarts below it.
-                if (after.isNotEmpty()) handleWipedRelay(base)
+                if (after.isNotEmpty()) handleWipedRelay(base, identity)
                 return PullPage(emptySet(), 0)
             }
             throw e
@@ -1038,7 +1256,7 @@ class SyncEngine(
         val epoch = result.epoch?.takeIf { it.isNotEmpty() }
         val knownEpoch = lock.withLock { store.getMeta(epochKey) }
         if (epoch != null && knownEpoch != null && knownEpoch != epoch) {
-            handleWipedRelay(base)
+            handleWipedRelay(base, identity)
             lock.withLock { store.setMeta(epochKey, epoch) }
             return PullPage(emptySet(), 0)
         }
@@ -1374,7 +1592,7 @@ class SyncEngine(
             val localCursor = lock.withLock { store.getMeta("cursor:$base") }?.toLongOrNull() ?: 0L
             val headSeq = status.account?.headSeq
             if (headSeq != null && headSeq < localCursor && (status.account?.events ?: 0L) == 0L) {
-                handleWipedRelay(base)
+                handleWipedRelay(base, identity)
             }
             bare.copy(
                 reachable = true,
