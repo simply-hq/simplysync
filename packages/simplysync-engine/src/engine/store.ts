@@ -388,10 +388,20 @@ export function createStore(
 
   // A temporary `setTransports([])` must not turn a previously synced database
   // into a "local-only" one for tombstone GC. Relay cursors/backfill markers
-  // are durable evidence that stale peers may still exist.
+  // are durable evidence that stale peers may still exist. Resets that delete
+  // them but keep the rows (re-key, wiped relay) leave `relayHistoryKey`
+  // behind, so the evidence outlives them; only a full local wipe drops it.
+  // Portable in snapshots like `cursor:`: the imported rows have the same peers.
+  const relayHistoryKey = "relay:history";
+  const keepRelayHistory = (): void => {
+    if (hasRelayHistory()) setMeta(relayHistoryKey, "1");
+  };
   const hasRelayHistory = (): boolean => {
     if (!state.driver) return false;
-    const prefixes = relayStateKeys("").map((key) => `${key}*`);
+    const prefixes = [
+      ...relayStateKeys("").map((key) => `${key}*`),
+      relayHistoryKey,
+    ];
     return (
       state.driver.select(
         `select 1 from "${SYNC_META_TABLE}" ` +
@@ -733,6 +743,7 @@ export function createStore(
     const { driver } = state;
     if (!driver) return;
     driver.transaction(() => {
+      keepRelayHistory();
       driver.exec(
         `delete from "${SYNC_OUTBOX_RELAY_TABLE}" where relay = ?`,
         [base],
@@ -764,6 +775,9 @@ export function createStore(
     if (!driver) return;
     const prefixes = relayStateKeys("").map((key) => `${key}*`);
     driver.transaction(() => {
+      // The old owner's other devices may still hold rows these tombstones
+      // deleted, and may join the new owner keeping them.
+      keepRelayHistory();
       driver.exec(`delete from "${SYNC_OUTBOX_TABLE}"`);
       driver.exec(`delete from "${SYNC_OUTBOX_RELAY_TABLE}"`);
       driver.exec(`delete from "${SYNC_SEEN_TABLE}"`);

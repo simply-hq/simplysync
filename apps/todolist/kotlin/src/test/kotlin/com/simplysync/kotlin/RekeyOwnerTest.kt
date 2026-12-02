@@ -413,6 +413,46 @@ class RekeyOwnerTest {
         }
     }
 
+    /**
+     * Another device of the old owner may still hold the deleted row and join
+     * the new owner keeping it, so the tombstone must stay.
+     */
+    @Test
+    fun aSyncedDatabaseStillRefusesTombstonePurgeAfterAReKey() = runBlocking {
+        val relay = OwnerRelay("http://relay.test")
+        network(relay)
+        val d = seeded(listOf(relay))
+        try {
+            d.engine.setTransports(emptyList())
+
+            d.engine.rekeyAppOwner(closeOldOwner = false)
+            assertEquals(0, d.engine.purgeDeleted(olderThanMs = 0))
+            // A second re-key finds only the marker and keeps it.
+            d.engine.rekeyAppOwner(closeOldOwner = false)
+            assertEquals(0, d.engine.purgeDeleted(olderThanMs = 0))
+            assertEquals(1, d.notes().count { it.isDeleted == 1L })
+        } finally {
+            d.engine.close()
+        }
+    }
+
+    @Test
+    fun aDatabaseThatNeverSyncedStillPurgesAfterAReKey() = runBlocking {
+        val d = Device(emptyList())
+        try {
+            d.engine.ready()
+            val gone = d.engine.insert("note", "body" to "gone").id!!
+            d.engine.delete("note", gone)
+
+            d.engine.rekeyAppOwner(closeOldOwner = false)
+
+            assertEquals(1, d.engine.purgeDeleted(olderThanMs = 0))
+            assertEquals(emptyList<Note>(), d.notes())
+        } finally {
+            d.engine.close()
+        }
+    }
+
     @Test
     fun refusesWithoutChangingAnything() = runBlocking {
         val relay = OwnerRelay("http://relay.test")

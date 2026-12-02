@@ -88,10 +88,16 @@ final class Store {
             "delete from \"\(Self.metaTable)\" where key = ?", [.text(key)])
     }
 
+    /// Left by a reset that clears the per-relay keys but keeps the rows (a
+    /// re-key), so the database stays "has synced" for tombstone purge; only a
+    /// full local wipe drops it.
+    static let relayHistoryKey = "relay:history"
+    private static let relayHistoryWhere =
+        "key glob 'push:*' or key glob 'cursor:*' or key glob 'backfill:*' or key = '\(relayHistoryKey)'"
+
     func hasRelayHistory() -> Bool {
         guard let rows = try? driver?.select(
-            "select 1 from \"\(Self.metaTable)\" "
-                + "where key glob 'push:*' or key glob 'cursor:*' or key glob 'backfill:*' limit 1")
+            "select 1 from \"\(Self.metaTable)\" where \(Self.relayHistoryWhere) limit 1")
         else { return false }
         return !rows.isEmpty
     }
@@ -242,6 +248,12 @@ final class Store {
     func resetOwnerSyncState() throws {
         guard let driver else { return }
         try driver.transaction {
+            // The old owner's other devices may still hold rows these tombstones
+            // deleted, and may join the new owner keeping them.
+            try driver.exec(
+                "insert or replace into \"\(Self.metaTable)\" (key, value) select ?, '1' "
+                    + "where exists (select 1 from \"\(Self.metaTable)\" where \(Self.relayHistoryWhere))",
+                [.text(Self.relayHistoryKey)])
             try driver.exec("delete from \"\(Self.outboxTable)\"")
             try driver.exec("delete from \"\(Self.seenTable)\"")
             try driver.exec(

@@ -250,7 +250,7 @@ the `id`. Values are validated against the schema, so an invalid write returns
 **Reclaiming space.** Tombstones are kept so the deletion can replicate.
 `purgeDeleted()` and `purgeRows()` reclaim them only in a database that has
 never used a relay. Once relay history exists they return `{ purged: 0 }`, even
-after transports are detached: without a durable cross-device deletion
+after transports are detached or the owner is re-keyed: without a durable cross-device deletion
 watermark, hard-deleting the tombstone could let a long-offline device
 resurrect the row.
 
