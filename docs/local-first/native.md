@@ -73,7 +73,7 @@ This is the state of `main`; "No" means the API does not exist in that engine.
 | Long-poll a relay that advertises `x-simplysync-max-wait` | Yes (`longPoll`, default on) | No: polls every `syncIntervalMs` | No: polls every `syncIntervalMs` |
 | Non-relay transport | No | `CloudKitTransport` ([iCloud](./icloud.md)) | No |
 | Retain a payload's unknown columns and fill them after an upgrade | Yes | No: unknown columns are dropped | No: unknown columns are dropped |
-| Encrypted DB export/import in the engine | `exportDatabase` / `importDatabase` | No | `exportDatabase` / `importDatabase` (same file format as TypeScript) |
+| Encrypted DB export/import in the engine | `exportDatabase` / `importDatabase` | `exportDatabase` / `importDatabase` (same file format as TypeScript) | `exportDatabase` / `importDatabase` (same file format as TypeScript) |
 | Re-key to a new owner, keeping local data | `rekeyAppOwner` / `closePreviousAppOwner` | `rekeyAppOwner` / `closePreviousAppOwner` | `rekeyAppOwner` / `closePreviousAppOwner` |
 | Encrypted blobs | Protocol primitives only (`encryptBlob`, `decryptBlob`); the app uploads and downloads chunks | Kit primitives only (`Blob.encrypt`, `Blob.decrypt`, `RelayClient.putBlob` / `hasBlob` / `getBlob`); the app stores manifests and moves chunks | Kit primitives only (`Blob.encrypt`, `Blob.decrypt`, `RelayClient.putBlob` / `hasBlob` / `getBlob`), as in Swift |
 | Local tombstone purge (only in a database that never used a relay; tombstones are retained in a synced database on every engine) | `purgeDeleted`, `purgeRows` | `purgeDeleted` | `purgeDeleted` |
@@ -87,7 +87,7 @@ This is the state of `main`; "No" means the API does not exist in that engine.
 ## The Swift package — `SimplySync`
 
 `Sources/SimplySync/Kit/` is a clean-room Swift port of `@simplysync/protocol` built on **Foundation
-+ CryptoKit only** — no UIKit, no third-party packages — so it also compiles and
++ CryptoKit only** (CommonCrypto for the backup file's PBKDF2) — no UIKit, no third-party packages — so it also compiles and
 runs on macOS and is unit-testable without a simulator. The one exception is the
 optional `CloudKitTransport`, which imports Apple's CloudKit and compiles only
 where that framework exists. The repository-root SwiftPM product and the
@@ -147,9 +147,9 @@ key into a second simulator, the TodoList web client, or the Expo app to watch
 them converge. Full run/verify steps are in the
 [Swift README](../../apps/todolist/swift/README.md).
 
-**Blobs** are kit-level and caller-managed, as in TypeScript. **Not ported:** the encrypted DB export/import (snapshot)
-format; see [feature support by engine](#feature-support-by-engine). Conflict resolution is row-level last-writer-wins by
-HLC; delete is a soft delete (`isDeleted`).
+**Blobs** are kit-level and caller-managed, as in TypeScript. The engine's `exportDatabase` / `importDatabase` read and
+write the TypeScript snapshot format (`SnapshotCrypto` in `Kit/`); see [feature support by engine](#feature-support-by-engine)
+for what is not ported. Conflict resolution is row-level last-writer-wins by HLC; delete is a soft delete (`isDeleted`).
 
 ## The Kotlin / JVM port
 
@@ -258,7 +258,7 @@ against the [protocol source](../../packages/simplysync-protocol).
 | HLC make / compare | `createHlc` / `compareHlc` | `HLC.make` / `HLC.compare` | `Hlc.make` / `Hlc.compare` |
 | Monotonic clock | engine-internal | `HLCClock.next()` | `HlcClock.next()` |
 | Push / pull | engine sync loop | `RelayClient.push` / `.pull` | `RelayClient.push` / `.pull` |
-| Encrypted DB snapshot | `snapshot-crypto.ts` + `engine.exportDatabase` / `importDatabase` | — (not ported) | `SnapshotCrypto` + `engine.exportDatabase` / `importDatabase` |
+| Encrypted DB snapshot | `snapshot-crypto.ts` + `engine.exportDatabase` / `importDatabase` | `SnapshotCrypto` + `engine.exportDatabase` / `importDatabase` | `SnapshotCrypto` + `engine.exportDatabase` / `importDatabase` |
 | Define a schema | `{ table: { col: Type } }` | `Schema([...])` | `Schema(mapOf(...))` |
 | Create the engine | `createSync(deps)(schema, cfg)` | `createSync(deps)(schema, cfg)` | `createSync(deps)(schema, cfg)` |
 | Declare payload compatibility | `cfg.schemaVersion` | `cfg.schemaVersion` | `cfg.schemaVersion` |

@@ -12,6 +12,12 @@ operators) observe without any code change on their side.
 
 ### Added
 
+- Swift engine: `exportDatabase(passphrase:)` and `importDatabase(_:recoveryKey:passphrase:)`,
+  reading and writing the TypeScript `simplysync-db-snapshot` file in both
+  keyings, with the TypeScript validation, write order and rollback. Under
+  `externalAppOwner` only a backup of that owner imports. The kit gains
+  `SnapshotCrypto` and `EncryptedEnvelopeV1`. Fixtures prove the format both
+  ways (`SnapshotTests.swift`, `swift-snapshot-interop.test.ts`).
 - Swift kit: encrypted blob primitives (`Blob.encrypt`, `Blob.decryptChunk`,
   `Blob.decrypt`) and `RelayClient.putBlob` / `hasBlob` / `getBlob`, byte
   compatible with the TypeScript `encryptBlob` format. Kit-level and

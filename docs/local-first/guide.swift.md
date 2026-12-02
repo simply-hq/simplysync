@@ -321,9 +321,8 @@ do {
 }
 ```
 
-This port has no `exportDatabase` yet, so the backup step is the app's: the
-refusal message is the prompt, and the app decides what "back up first" means on
-that platform.
+The refusal message is the prompt; "back up first" is
+[`exportDatabase()`](#back-up-to-a-file): hand the user the file, then force.
 
 Both call your `reloadApp` afterward so the UI re-evaluates against the new owner.
 
@@ -371,6 +370,56 @@ Re-keying cannot recall data someone already pulled with the old phrase, and
 blob chunks are not migrated. See
 […my recovery phrase leaks?](./sync.md#my-recovery-phrase-leaks) for the
 crash-safety guarantees and limits.
+
+### Back up to a file
+
+`exportDatabase()` builds the file a user carries to a new main device without
+relying on a relay: every app table (tombstones included) plus the recovery key
+and sync cursors, encrypted. It is the TypeScript `exportDatabase` format, so a
+file from either engine imports in the other. File I/O stays with you.
+
+```swift
+let backup = try await engine.exportDatabase()                     // keyed by the recovery key
+let sealed = try await engine.exportDatabase(passphrase: secret)   // a separate secret
+let file = try JSONEncoder().encode(backup)                         // save it, or hand it to a share sheet
+
+try await engine.importDatabase(String(decoding: file, as: UTF8.self), recoveryKey: recoveryKey)
+try await engine.importDatabase(sealed, passphrase: secret)        // an EncryptedEnvelopeV1 works too
+```
+
+By default the file is encrypted with a key derived from the owner's recovery
+key, so restoring needs nothing new (`recoveryKey` defaults to this device's).
+`passphrase:` protects it with a separate secret instead (PBKDF2-SHA256, 600,000
+iterations, over the NFKC form of the text), one that survives losing the
+recovery key. An empty passphrase means the recovery-key mode.
+
+`importDatabase` adopts the backup's owner and **replaces** all local data: app
+rows, tombstones, the sync cursors and the clock mark. The outbox, seen set and
+deferred events start empty, and no relay's push state travels, so the next
+sync re-seeds every configured relay from the restored rows (relays drop the
+duplicates). Then `reloadApp` runs. A table or column this build does not know
+is dropped; a table the file lacks ends up empty.
+
+Everything is checked before anything changes. A wrong passphrase or tampered
+file throws `SnapshotCryptoError.decryptFailed`, a file that is not a backup
+`.invalidEnvelope`, and anything else — a recovery key for another owner, a
+missing passphrase, a malformed row, two embedded credentials that disagree —
+`EngineError.importRefused(reason)`. In each case the data and the stored
+credential are as they were.
+
+The credential lives in the Keychain, outside the SQLite transaction. The
+import writes it first, then replaces the database in one transaction, and
+writes the old credential back if that transaction fails. A crash between the
+two can still leave the next launch on the backup's owner over the previous
+data; running the import again completes it.
+
+- Under `externalAppOwner` the app owns the credential: only a backup of that
+  same owner imports, and secure storage is not touched.
+- A pending re-key close (`<name>:retiringOwner`) is left as it is. It still
+  runs once the relays hold the current owner's copy, and is dropped instead if
+  the imported owner is the one being closed.
+- Blob chunk bytes are not in the file; restored manifests still need their
+  original encrypted chunk store.
 
 ## Syncing with a relay
 
@@ -444,8 +493,7 @@ phrase without typing it.
 - **Blobs are kit-level, caller-managed** (as in TypeScript): `Blob.encrypt` /
   `decryptChunk` / `decrypt` and `RelayClient.putBlob` / `hasBlob` / `getBlob`.
   Storing the manifest, queueing uploads and caching chunks is the app's job.
-- **Not ported:** encrypted DB export/import (snapshot) and the
-  fluent index builder. The protocol, schema, mutations, queries,
+- **Not ported:** the fluent index builder. The protocol, schema, mutations, queries,
   identity, relay sync, and LWW are all here.
 - **Identity interoperates by `sf1_` key and phrase** — Swift uses the same
   SLIP-21 labels as the TS protocol (`"SimplySync"`); see the
