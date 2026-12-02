@@ -367,6 +367,34 @@ describe("rekeyAppOwner", () => {
     engine.close();
   });
 
+  test("a synced database still refuses tombstone purge after a re-key", async () => {
+    // Another device of the old owner may still hold the deleted row and join
+    // the new owner keeping it, so the tombstone must stay.
+    const relay = ownerRelay("relay.test");
+    const { engine } = await seeded([relay]);
+    engine.setTransports([]);
+
+    await engine.rekeyAppOwner({ closeOldOwner: false });
+
+    expect(engine.purgeDeleted({ olderThanMs: 0 }).purged).toBe(0);
+    expect((await allNotes(engine)).filter((n) => n.isDeleted === 1)).toHaveLength(1);
+    engine.close();
+  });
+
+  test("a database that never synced still purges after a re-key", async () => {
+    const { engine } = device([]);
+    await engine.ready;
+    const gone = engine.insert("note", { body: "gone" });
+    if (!gone.ok) throw new Error("insert failed");
+    engine.delete("note", gone.value.id);
+
+    await engine.rekeyAppOwner({ closeOldOwner: false });
+
+    expect(engine.purgeDeleted({ olderThanMs: 0 }).purged).toBe(1);
+    expect(await allNotes(engine)).toEqual([]);
+    engine.close();
+  });
+
   test("refuses without changing anything", async () => {
     const relay = ownerRelay("relay.test");
     const { engine } = await seeded([relay]);

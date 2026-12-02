@@ -107,6 +107,15 @@ operators) observe without any code change on their side.
 
 ### Fixed
 
+- Tombstone purge (`purgeDeleted`, and `purgeRows` in TypeScript) stays
+  refused after `rekeyAppOwner()` in a database that has synced. The re-key
+  cleared every per-relay key the guard reads, so with no relay configured
+  (or before the next sync) a purge could hard-delete tombstones the owner's
+  other devices still needed, and a device joining the new owner with its rows
+  would resurrect them. The reset now leaves a durable `relay:history` meta key,
+  as does the TypeScript wiped-relay reset; a full local wipe (restore) still
+  clears it. A database that never synced still purges. TypeScript, Swift and
+  Kotlin.
 - Swift: restoring an owner a re-key has closed throws
   `EngineError.ownerClosed` (the relay answered `410`) instead of
   `EngineError.noBackup`. **Behaviour change** for apps that switch

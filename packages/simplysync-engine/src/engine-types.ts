@@ -180,7 +180,9 @@ export interface DbSnapshot {
   /**
    * `_sync_meta` entries that describe the owner's data rather than this
    * device's delivery state: the HLC high-water mark (`hlc:*`) and per-relay
-   * pull cursors (`cursor:*`). Per-relay push cursors and backfill markers are
+   * pull cursors (`cursor:*`), plus `relay:history` when a re-key or wiped
+   * relay cleared those cursors (it keeps tombstone purge refused, as a
+   * `cursor:*` key would). Per-relay push cursors and backfill markers are
    * excluded on both export and import, so a device restoring a snapshot
    * re-seeds every relay from the rows it holds (the relay dedupes by event
    * id) instead of trusting that the exporter's outbox had drained.

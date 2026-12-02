@@ -12,6 +12,15 @@ class Store(private val schema: Schema, private val config: SyncEngineConfig) {
         const val SEEN = "_sync_seen"
         const val DEFERRED = "_sync_deferred"
         const val META = "_sync_meta"
+
+        /**
+         * Left by a reset that clears the per-relay keys but keeps the rows (a
+         * re-key), so the database stays "has synced" for tombstone purge; only
+         * a full local wipe drops it.
+         */
+        const val RELAY_HISTORY_KEY = "relay:history"
+        private const val RELAY_HISTORY_WHERE =
+            "key glob 'push:*' or key glob 'cursor:*' or key glob 'backfill:*' or key = '$RELAY_HISTORY_KEY'"
     }
 
     var driver: SqliteDriver? = null
@@ -79,10 +88,7 @@ class Store(private val schema: Schema, private val config: SyncEngineConfig) {
     }
 
     fun hasRelayHistory(): Boolean =
-        driver?.select(
-            "select 1 from \"$META\" " +
-                "where key glob 'push:*' or key glob 'cursor:*' or key glob 'backfill:*' limit 1",
-        )?.isNotEmpty() == true
+        driver?.select("select 1 from \"$META\" where $RELAY_HISTORY_WHERE limit 1")?.isNotEmpty() == true
 
     fun deferRemoteEvent(eventId: String, payloadJson: String, retryAfterMs: Long? = null) {
         driver?.exec(
@@ -190,6 +196,13 @@ class Store(private val schema: Schema, private val config: SyncEngineConfig) {
     fun resetOwnerSyncState() {
         val driver = driver ?: return
         driver.transaction {
+            // The old owner's other devices may still hold rows these tombstones
+            // deleted, and may join the new owner keeping them.
+            driver.exec(
+                "insert or replace into \"$META\" (key, value) select ?, '1' " +
+                    "where exists (select 1 from \"$META\" where $RELAY_HISTORY_WHERE)",
+                listOf(SqliteValue.Text(RELAY_HISTORY_KEY)),
+            )
             driver.exec("delete from \"$OUTBOX\"")
             driver.exec("delete from \"$SEEN\"")
             driver.exec(

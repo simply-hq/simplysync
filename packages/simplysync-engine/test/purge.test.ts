@@ -507,6 +507,44 @@ describe("purgeDeleted (store, pending-push guard)", () => {
   });
 });
 
+describe("relay history (store, resets that keep the rows)", () => {
+  function makeStore() {
+    const { driver } = memoryDriver();
+    const state = createEngineState({ name: "history" });
+    state.driver = driver;
+    const store = createStore(state, schema, { name: "history" });
+    store.ensureSchema();
+    return store;
+  }
+
+  test("survives a re-key reset and a wiped-relay reset; a full wipe drops it", () => {
+    const store = makeStore();
+    store.setPullCursor("http://relay.example", "7");
+    store.resetOwnerSyncState();
+    expect(store.hasRelayHistory()).toBe(true);
+    store.resetOwnerSyncState(); // a second reset finds only the marker
+    expect(store.hasRelayHistory()).toBe(true);
+    // It travels with the rows, as `cursor:` does.
+    const imported = makeStore();
+    imported.importSnapshot(store.exportSnapshot("key"));
+    expect(imported.hasRelayHistory()).toBe(true);
+    store.wipeLocalData();
+    expect(store.hasRelayHistory()).toBe(false);
+
+    const wiped = makeStore();
+    wiped.setPullCursor("http://relay.example", "7");
+    wiped.resetRelaySyncState("http://relay.example");
+    expect(wiped.hasRelayHistory()).toBe(true);
+  });
+
+  test("a database that never synced gains no history from a reset", () => {
+    const store = makeStore();
+    store.resetOwnerSyncState();
+    store.resetRelaySyncState("http://relay.example");
+    expect(store.hasRelayHistory()).toBe(false);
+  });
+});
+
 describe("purgeDeleted (store, unparseable tombstone)", () => {
   test("a tombstone whose updatedAt is not an HLC is never reclaimed", () => {
     // purgeDeleted decides "old enough" from the millis encoded in updatedAt.

@@ -162,7 +162,7 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
                 startPolling()
                 // Finish a re-key's close that a crash or an unreachable relay
                 // left pending. (This engine has no explicit-only sync mode.)
-                Task { await self.closePreviousAppOwner() }
+                Task { await self.finishPreviousOwnerClose() }
             }
         } catch {
             setError(describe(error))
@@ -378,6 +378,13 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
     @discardableResult
     public func closePreviousAppOwner() async -> [OwnerCloseResult] {
         await bootTask.value
+        return await finishPreviousOwnerClose()
+    }
+
+    /// `closePreviousAppOwner` without the wait for boot. Boot itself calls
+    /// this: its detached task can get here before `init` has assigned
+    /// `bootTask`, and reading that implicitly unwrapped property then traps.
+    private func finishPreviousOwnerClose() async -> [OwnerCloseResult] {
         let pair: (current: Identity, retiring: Identity)? = lock.withLock {
             guard let current = identity, let retiring = retiringIdentity() else { return nil }
             // A re-key that stopped before its new credential was saved leaves

@@ -287,6 +287,32 @@ final class RekeyOwnerTests: XCTestCase {
         XCTAssertNil(storage.getItem(retiringKey))
     }
 
+    /// Another device of the old owner may still hold the deleted row and join
+    /// the new owner keeping it, so the tombstone must stay.
+    func testASyncedDatabaseStillRefusesTombstonePurgeAfterARekey() async throws {
+        let relay = OwnerRelay("relay.test")
+        let (engine, _) = try await seeded([relay])
+        engine.setTransports([])
+
+        _ = try await engine.rekeyAppOwner(closeOldOwner: false)
+        XCTAssertEqual(engine.purgeDeleted(olderThanMs: 0), 0)
+        // A second re-key finds only the marker and keeps it.
+        _ = try await engine.rekeyAppOwner(closeOldOwner: false)
+        XCTAssertEqual(engine.purgeDeleted(olderThanMs: 0), 0)
+        XCTAssertEqual(allNotes(engine).filter { $0.isDeleted == 1 }.count, 1)
+    }
+
+    func testADatabaseThatNeverSyncedStillPurgesAfterARekey() async throws {
+        let (engine, _) = try await device([])
+        let gone = try XCTUnwrap(engine.insert("note", ["body": "gone"]).id)
+        XCTAssertTrue(engine.delete("note", id: gone).isOk)
+
+        _ = try await engine.rekeyAppOwner(closeOldOwner: false)
+
+        XCTAssertEqual(engine.purgeDeleted(olderThanMs: 0), 1)
+        XCTAssertEqual(allNotes(engine), [])
+    }
+
     func testRefusesWithoutChangingAnything() async throws {
         let relay = OwnerRelay("relay.test")
         let (engine, _) = try await seeded([relay])

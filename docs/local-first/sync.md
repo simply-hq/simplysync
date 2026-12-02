@@ -583,7 +583,10 @@ const { owner, closed } = await engine.rekeyAppOwner();
 `rekeyAppOwner` keeps every local row and tombstone, adopts a new identity
 (minted, or `{ recoveryKey }`), and forgets the old owner's delivery state —
 outbox, per-relay acknowledgements, and every relay's `cursor:`, `push:`,
-`backfill:` and `epoch:` keys. With the `backfill:` markers gone, the next pass
+`backfill:` and `epoch:` keys. If any of those existed it leaves a
+`relay:history` marker in their place, so tombstone purge stays refused: the
+old owner's other devices may still hold the deleted rows and join the new
+owner keeping them. With the `backfill:` markers gone, the next pass
 re-seeds every configured relay through the same backfill a
 [wiped relay](#the-relays-data-is-reset-or-lost) gets: one upsert per current
 row, under the new owner. Unsent edits are rows, so they travel with it.
