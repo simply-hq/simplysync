@@ -145,6 +145,15 @@ export async function launchCloudflareRelay(
   }
 
   let killed = false;
+  // A relay that dies mid-suite otherwise surfaces only as "Unable to connect"
+  // in every later test, with the one output that says why thrown away.
+  void proc.exited.then((code) => {
+    if (killed) return;
+    console.error(
+      `[relay-conformance] wrangler dev for ${baseUrl} exited unexpectedly ` +
+        `(code ${code}, signal ${proc.signalCode ?? "none"})\n${describeProcess()}`,
+    );
+  });
   return {
     baseUrl,
     async kill(): Promise<void> {

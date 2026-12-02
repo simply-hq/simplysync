@@ -9,7 +9,12 @@
 // the descriptor carries the number instead of the test branching on a name. A
 // contract test may read an adapter's numbers; it must never read its name.
 
-import { isGoAvailable, launchRelay, type LaunchedRelay } from "./launch-relay";
+import {
+  isGoAvailable,
+  launchAll,
+  launchRelay,
+  type LaunchedRelay,
+} from "./launch-relay";
 import {
   isWranglerAvailable,
   launchCloudflareRelay,
@@ -87,7 +92,7 @@ async function bootProfiles(
 ): Promise<BootedRelays> {
   const names = Object.keys(PROFILE_VARS) as ProfileName[];
   const limitNames = Object.keys(GO_LIMIT_VARS) as LimitProfileName[];
-  const launched = await Promise.all([
+  const launched = await launchAll([
     ...names.map((name) => launch(PROFILE_VARS[name])),
     ...limitNames.map((name) =>
       limitVars ? launch(limitVars[name]) : null,
