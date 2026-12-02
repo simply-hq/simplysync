@@ -519,7 +519,9 @@ describe("a chunked (Content-Length-less) body is bounded", () => {
       await goTiny.kill();
       await cfTiny?.kill();
     }
-  });
+    // Boots two relays inside the test body; a wrangler cold start alone can
+    // outlast the default 5 s on a busy runner.
+  }, BOOT_MS);
 });
 
 // Both relays enforce an opt-in global storage ceiling (MAX_TOTAL_BYTES) on top
