@@ -34,6 +34,8 @@ The owner, its recovery key, and moving it between devices.
 | `engine.appOwner` | `suspend () -> AppOwner?` | `{ id, recoveryKey, writeKey, mnemonic? }`. |
 | `engine.restoreAppOwner` | `suspend (String, force: Boolean)` or `(String, MnemonicIdentityProfile, force: Boolean)` | Restore from a key/phrase; mnemonic restore can auto-detect or explicitly select a profile. |
 | `engine.resetAppOwner` | `suspend (force: Boolean)` | New owner, wipes local data. Refuses unless a relay is confirmed to hold a copy. |
+| `engine.exportDatabase` | `suspend (passphrase: String? = null) -> String` | Encrypted snapshot file (JSON text): app rows + portable metadata, read in one SQLite transaction. Keyed by the recovery key unless a passphrase is given. Interoperates with TypeScript. |
+| `engine.importDatabase` | `suspend (file: String, recoveryKey: String? = null, passphrase: String? = null)` | Restore a backup: adopts its identity and REPLACES local data. Validates everything first; a refusal changes nothing. |
 
 ## Sync
 

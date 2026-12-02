@@ -73,7 +73,7 @@ This is the state of `main`; "No" means the API does not exist in that engine.
 | Long-poll a relay that advertises `x-simplysync-max-wait` | Yes (`longPoll`, default on) | No: polls every `syncIntervalMs` | No: polls every `syncIntervalMs` |
 | Non-relay transport | No | `CloudKitTransport` ([iCloud](./icloud.md)) | No |
 | Retain a payload's unknown columns and fill them after an upgrade | Yes | No: unknown columns are dropped | No: unknown columns are dropped |
-| Encrypted DB export/import in the engine | `exportDatabase` / `importDatabase` | No | No: `SnapshotCrypto` envelope only |
+| Encrypted DB export/import in the engine | `exportDatabase` / `importDatabase` | No | `exportDatabase` / `importDatabase` (same file format as TypeScript) |
 | Re-key to a new owner, keeping local data | `rekeyAppOwner` / `closePreviousAppOwner` | `rekeyAppOwner` / `closePreviousAppOwner` | `rekeyAppOwner` / `closePreviousAppOwner` |
 | Encrypted blobs | Protocol primitives only (`encryptBlob`, `decryptBlob`); the app uploads and downloads chunks | Kit primitives only (`Blob.encrypt`, `Blob.decrypt`, `RelayClient.putBlob` / `hasBlob` / `getBlob`); the app stores manifests and moves chunks | Kit primitives only (`Blob.encrypt`, `Blob.decrypt`, `RelayClient.putBlob` / `hasBlob` / `getBlob`), as in Swift |
 | Local tombstone purge (only in a database that never used a relay; tombstones are retained in a synced database on every engine) | `purgeDeleted`, `purgeRows` | `purgeDeleted` | `purgeDeleted` |
@@ -201,13 +201,15 @@ tests; an Android app injects its own `android.database`-backed driver. Treat th
 protocol core as pinned: **update it wholesale, don't fork it**, or clients stop
 being able to sync with each other.
 
-**Extra over Swift:** `SnapshotCrypto` ports the encrypted DB-snapshot envelope
-for relay-free device switches — AES-256-GCM keyed either by the recovery phrase
-(`deriveBackupKeyBytes`, SLIP-21 `["SimplySync","BackupKey"]`) or by a passphrase
-(PBKDF2-HMAC-SHA256, default 600k iterations). It is crypto only: the engine has
-no `exportDatabase` / `importDatabase`, so the app serializes and restores the
-rows itself. **Blobs** are kit-level and caller-managed, as in TypeScript and
-Swift.
+**Extra over Swift:** encrypted DB snapshots for relay-free device switches.
+`SnapshotCrypto` ports the envelope — AES-256-GCM keyed either by the recovery
+phrase (`deriveBackupKeyBytes`, SLIP-21 `["SimplySync","BackupKey"]`) or by a
+passphrase (PBKDF2-HMAC-SHA256, default 600k iterations) — and the engine's
+`exportDatabase` / `importDatabase` read and replace the database with it, with
+the TypeScript semantics. Files move between Kotlin and TypeScript in both
+directions; an owner on the legacy Evolu profile restores only on Kotlin (see
+the [Kotlin guide](./guide.kotlin.md#back-up-to-a-file)). **Blobs** are
+kit-level and caller-managed, as in TypeScript and Swift.
 
 ## Identity derivation & the interop boundary
 
@@ -256,7 +258,7 @@ against the [protocol source](../../packages/simplysync-protocol).
 | HLC make / compare | `createHlc` / `compareHlc` | `HLC.make` / `HLC.compare` | `Hlc.make` / `Hlc.compare` |
 | Monotonic clock | engine-internal | `HLCClock.next()` | `HlcClock.next()` |
 | Push / pull | engine sync loop | `RelayClient.push` / `.pull` | `RelayClient.push` / `.pull` |
-| Encrypted DB snapshot | `snapshot-crypto.ts` + `engine.exportDatabase` / `importDatabase` | — (not ported) | `SnapshotCrypto` (envelope only; no engine export/import) |
+| Encrypted DB snapshot | `snapshot-crypto.ts` + `engine.exportDatabase` / `importDatabase` | — (not ported) | `SnapshotCrypto` + `engine.exportDatabase` / `importDatabase` |
 | Define a schema | `{ table: { col: Type } }` | `Schema([...])` | `Schema(mapOf(...))` |
 | Create the engine | `createSync(deps)(schema, cfg)` | `createSync(deps)(schema, cfg)` | `createSync(deps)(schema, cfg)` |
 | Declare payload compatibility | `cfg.schemaVersion` | `cfg.schemaVersion` | `cfg.schemaVersion` |
@@ -292,7 +294,9 @@ swiftc ../../../Sources/SimplySync/Kit/*.swift verify/main.swift -o /tmp/ssverif
 
 **Kotlin** — the JUnit suite covers the canonical BIP39 zero-entropy vector, the
 `Evolu` identity-path regression guard, envelope round-trips, `SnapshotCrypto`,
-HLC ordering, canonical JSON, and PBKDF2:
+HLC ordering, canonical JSON, and PBKDF2. `SnapshotImportExportTest` imports
+snapshot files written by the TypeScript engine (both keyings), and the
+TypeScript engine's `kotlin-snapshot.test.ts` imports files Kotlin wrote:
 
 ```sh
 cd apps/todolist/kotlin

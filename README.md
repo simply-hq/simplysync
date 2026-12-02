@@ -177,7 +177,7 @@ feature parity above that:
 | Forward events between relays | Yes | No | No |
 | iCloud (CloudKit) transport | No | Yes | No |
 | Keep unknown columns across an app upgrade | Yes | No | No |
-| Encrypted database export/import | Yes | No | Crypto only |
+| Encrypted database export/import | Yes | No | Yes |
 | Re-key to a new recovery phrase, keeping local data | Yes | Yes | Yes |
 | Encrypted blobs | Low-level primitives | Low-level primitives | Low-level primitives |
 | Sync log, deterministic ids | Yes | No | No |

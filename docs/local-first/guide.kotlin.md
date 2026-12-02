@@ -332,15 +332,11 @@ a copy, throwing `IllegalStateException` with the condition that failed
 try {
     engine.resetAppOwner()
 } catch (e: IllegalStateException) {
-    // Show e.message, let the user copy their recovery phrase or otherwise save
-    // the data, and only then force it.
+    // Show e.message, offer a backup, and only then force it.
+    val backup = engine.exportDatabase() // hand the user the file first
     engine.resetAppOwner(force = true)
 }
 ```
-
-This port has no `exportDatabase` yet, so the backup step is the app's: the
-refusal message is the prompt, and the app decides what "back up first" means on
-that platform.
 
 Both call your `reloadApp` afterward so the UI re-evaluates against the new owner.
 
@@ -390,6 +386,53 @@ Re-keying cannot recall data someone already pulled with the old phrase, and
 blob chunks are not migrated. See
 […my recovery phrase leaks?](./sync.md#my-recovery-phrase-leaks) for the
 crash-safety guarantees and limits.
+
+### Back up to a file
+
+`exportDatabase()` builds the file a user carries to a new main device without
+relying on a relay: every app table (tombstones included), the recovery key and
+the sync cursors, encrypted. It returns the file's JSON text; writing it out
+(share sheet, Storage Access Framework) stays with you.
+
+```kotlin
+val backup = engine.exportDatabase()                        // keyed by the recovery key
+val sealed = engine.exportDatabase(passphrase = passphrase) // a separate secret
+
+engine.importDatabase(backup, recoveryKey = phrase)         // or passphrase = passphrase
+```
+
+- By default the file is keyed by the owner's recovery key, so restoring needs
+  nothing new; `recoveryKey` defaults to this device's own. A passphrase is an
+  independent secret that survives losing the phrase (PBKDF2-SHA256, 600,000
+  iterations, NFKC-normalized). An empty passphrase means recovery keying.
+- The format is the TypeScript engine's: files move between Kotlin and
+  TypeScript in both directions, in both modes.
+- `importDatabase` adopts the backup's owner and **replaces** all local rows.
+  The file proves ownership, so no relay is consulted. The outbox, seen set
+  and deferred events start empty and no relay counts as seeded, so every
+  configured relay is re-uploaded from the restored rows; the HLC is raised to
+  the backup's mark; queries refresh; `reloadApp` runs.
+- Everything is checked before anything is written. A file that is not a
+  backup or fails its tag throws `SnapshotCryptoException` (`invalidEnvelope`,
+  `decryptFailed`); a wrong or invalid credential, a missing passphrase,
+  malformed contents or conflicting embedded credentials throw
+  `EngineException`. Either way nothing changed.
+- The credential lives in secure storage, outside the SQLite transaction. It is
+  written first and written back if the replacement fails, so a failed import
+  leaves both as they were. A crash between the two can still leave the next
+  launch on the backup's owner over the previous rows; running the import again
+  completes it.
+- **Legacy profile.** An owner on `EVOLU_LEGACY_V1` exports its phrase under a
+  Kotlin-only field. Another Kotlin device restores it on that profile;
+  TypeScript (and any engine without the profile) refuses the file instead of
+  deriving a different owner. An app pinned to `SIMPLYSYNC_V1` refuses it too.
+- Under `externalAppOwner` only a backup of that owner imports, and secure
+  storage is not written. A pending re-key close (`<name>:retiringOwner`) is
+  left as it was: it still finishes, and is dropped if the backup is that
+  owner.
+- Tables or columns this build does not know are ignored; a table missing from
+  the file ends up empty, a missing column reads `NULL`. Blob chunk bytes are
+  not in the file: restored manifests still need their original chunk store.
 
 ## Syncing with a relay
 
@@ -447,8 +490,9 @@ Cloudflare or on your own server ([Self-hosting](./self-hosting.md)).
   `Blob.encrypt` / `decryptChunk` / `decrypt` and `RelayClient.putBlob` /
   `hasBlob` / `getBlob`. Storing the manifest, queueing uploads and caching
   chunks is the app's job.
-- **Not ported:** the fluent index builder. The encrypted DB snapshot format
-  *is* ported separately as `SnapshotCrypto`.
+- **Not ported:** the fluent index builder.
+- **`exportDatabase` returns JSON text** rather than an envelope object, and
+  `importDatabase` takes that text.
 - **A legacy mnemonic profile.** New phrases interoperate with TS/Swift; Kotlin
   additionally retains Evolu-derived owners for safe Android upgrades ([Identity management](#identity-management)).
 
