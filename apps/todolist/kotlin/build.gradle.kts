@@ -67,4 +67,9 @@ tasks.withType<Test> {
         ?: System.getenv("SIMPLYSYNC_RECOVERY_KEY"))?.let {
         systemProperty("SIMPLYSYNC_RECOVERY_KEY", it)
     }
+    // Regenerate the Kotlin snapshot vector the TypeScript engine test reads:
+    // ./gradlew test --tests '*SnapshotImportExportTest*' -PsnapshotFixtureOut=<path>
+    (project.findProperty("snapshotFixtureOut") as String?)?.let {
+        systemProperty("snapshotFixtureOut", it)
+    }
 }

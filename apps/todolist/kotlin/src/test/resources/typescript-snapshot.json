@@ -1,0 +1,81 @@
+{
+  "generatedBy": "apps/todolist/kotlin/src/test/resources/generate-typescript-snapshot.ts",
+  "recoveryKey": "project welcome glory mercy source seat soccer jaguar taste shoot always monkey",
+  "passphrase": "ﬁx-the-Åle",
+  "ownerId": "hiYw0lggCjKy623Gm8Zs0A",
+  "recoveryKeyed": {
+    "format": "simplysync-db-snapshot",
+    "version": 1,
+    "keying": "recovery-phrase",
+    "ownerId": "hiYw0lggCjKy623Gm8Zs0A",
+    "cipher": {
+      "algo": "AES-256-GCM",
+      "nonce": "gjmuL7nj1S0kj-H9",
+      "tag": "lZaaZ17stqlbkF5tBWZe5Q"
+    },
+    "ciphertext": "fK7otETeuVcRB2owWAHJktKWByaJ-simj9XJa1Ux3J1J26FXFOqHJ2Uotxmc9Rn3oOyowMkCRyyAgzFBViyGCwZfw-UDbIIg5AzJI-iZsmHiGclM8w-gjWWBvzuCMWPdjoI2cTWC__NGDSfJoEhE6pxyt1yh-2dCxkaLTu7KjC2PHHtIV-op02q88Hxvy5O5lQi5zHvejocini7QRzNlmN4WHtfABW7MsXz7bk0ufc4aCFQaRJKjrk0Bh_7N33nZJjRTe7QMnpE0hJCFiUNSRA3wssBkvIdgBwJ8mXdMjqgsAbFFFZCr-pWwGCKHdwDH04cOjdC0JcQTHJOrxVYw9WurNuhwcokAk_f_C9oKPtOWERq0nlVeSUTQIlcQq-ZdXozOWWO-4KXDcAPw7e1gAIhri_s_7L5Iv3cF5VqG-4CYSA8SlBIavl3z07Ghpq5KR45YgPU6krxOWm_hPKdcrpiIxa2bjBo-rR9fRpYD9lXx5ZkEELySBqJEjfx2AMMmJZlH9Ji11t1TgQHhvPgjbv3ktoLZ4zrN2BWi92z53vHvPY1kNoroFh2UFvWmp_1LzrHz8wbIYtKDUnKCVnjsQaPOO4P5zSKTWo2YV46Vt160VnAzFdv10agmRI_o_RRpNtbSnPaSLMwL2Z29kSm7R67enH19_jGn1yxzmAHzi_UeLnbDYz_bWc0WB81nMbmRx2qIy7KgRndZLFvSOe7oTQv1WtnIWsCHQUaWvYRyzGGLkVzn1tJwDJnUJKSlGRmiNf6CQr84nJSz8vZ5DXCBrGOkVF8LzDx6rl00dk_tI3aO-FO4tkoXb5n7l8LIN1nSuBhgor21hlpPGKfyhbHeJvNt_rbMi_23toD8GBrDlKtVNJ7Wl-6g6J2goPFXVESJ545nfFM4e0vXFBLVxxfkQHe7ZXOXLs0P59rBacZ8OnsMqbQqc253bALbD1xRGhS8iAK8teM0Od__gBsv-gE3jc_AMVbQrQtgMk2Rb1g7OLIey-HZ0mZpUmJDFMPXXJcEGYvuHzy6j4RU_lx1nkcsTBW0rihKfXmrpuIhrR6kiBMB4jfz6pHRTYP6NJwA59Qh8tEpsmayd2VtY7QuL_lXDXMJ6sirTap8d7xKW7cYH_SM-0Uty9CJNfjIb84Gj8YHc73YieA7KOh9dcV4VgfxC7VIffWpQ3gj7WY_QzJA_GV9NKTA2yog2B8wpOFp0wByVMYoVLp_sy1B3-i93J2cYOvYPe5YlmTLOK9LkaLbmO4LPCaVF8xXN8fJCBcUWP0mtNPPGbpEoAdMSV0xpqa3gplky2IILLbciREKTFlYnMQ8_A78t8M7f22Y1rUmoDakbxN_GPgjDaXsXQVgFrWV7TC0ug9WoQ5A53CWeB9WyeUTNtFH6BjKxDusnAzrGYfqQNZr1q8c8B88kGQECCIRuDbg7O0Onz2-K7Y3jU6fyki7qca2BlZe4yBYAmDSResu"
+  },
+  "passphraseKeyed": {
+    "format": "simplysync-db-snapshot",
+    "version": 1,
+    "keying": "passphrase",
+    "kdf": {
+      "algo": "PBKDF2",
+      "hash": "SHA-256",
+      "iterations": 600000,
+      "salt": "f0i_9IlnkJYoSmVlBA9Yzw"
+    },
+    "cipher": {
+      "algo": "AES-256-GCM",
+      "nonce": "bIzCUVT8fga4VenI",
+      "tag": "7PLEb3s2_N9a-8MUhs3baA"
+    },
+    "ciphertext": "scjcuT1otkK1P77j2PmHdDGuMozBzSB-BDreCX2i2qwgDwaeOQlkjAG6rZ7dQYiO7GaGs4ptmLx7Bak0PhbGVCRZ0rD4c8IRW0NeIc7ydqAqFKIfOlXE0BK_dcel2ueOSt2lRIpIJuBs6KF9ECdJesWLlzYlnAonLgoicLbF5-4QJfLvJIZNuFv3V0884WoaX-cUVMcrApW47C9YagSR0aM96w438jAizRxGmZhKEEgkWHe3UOtF0Po85KyUDehjwtA-_QV_ZoRiF7KAQvP6diKnf5PZOchBCQITZhyDUOWKHt0f6n7qqUM2sn3TcKv4v1ut78pjrfGRvsJK7GipY_lPLnhSWETH_k5B6VaUIPwsHDKygSkDTRYWnKk_qnZmfPUSq5Ltf_77Jd_fBB41BXlTB-5HzUeg2-yrvT2JodjUPrChLV506Bs_1AreC4d8wQnCJz3WrlyE6_8SrBMgJ6oor6YiK4TJIKR-4XwjrtfOLIgUiiyRVEEj1fHGpEILGVjp9YWqnhLYxQRlppM65wC-9S_HtFQTI-xK7gdkPwGbi6uPOpMU688SN7Vzh42bowCPlg0qgi_LDgOSXjuSBF8c25PaIJuCXolEi4_oXBAJ50qaV4_F0W3HT2-gvcqgTdCRw0ElIT3rE7JEZK0fusfylaHv-GDnPPD2yNNDgJxtOtoW3gfdEIW0rZPVK4GMg53ldjiJ_apk0UUOz98CGggeLp7ir0wepwLNQHHG1x0PAUNoVVSE_8qMIyBkVWoijKZDuZxNnddiENH5uSeQfX1FuHHLip4B-zKRyb9G_VWm_oGmISD6nNQb-5l0g4qxF3PUvaaZPdXf0EoEaCa-stQiAxrj8phjAcMtoaw-welIxCKne8tjgygeYhieoLWQuGyf6i5TROJsSFu9z8n_Bi_SHsQ-fxKir7rljQObt2CBzPQ4V9YRazaChyd9qAouC73clrpt7AMNqdvx_laqgswTcK_pWL5tpIaaug9dX3NyIJqY_d0r3h524H9iwXidZL3InSZmiMSQX4V7lsnGt7TtFNubD4VlduS5rOVNIAjrt-8OUiksy2I_To9xyXBZIALbV1M6jNdvG1QJpIlr2rl7701BaI2B2-WEWK5KUtpEWzzxBxm8IHnRX9UlJOMrFhBf8j7f2htNNDbzpA7VXDMr4L4a-T9MBgaBkwMoXxHRxprSITjv0YZ2NNBgbLqcpHWBEQiIaAHFCBpCsSoMOrICGW_0c163Y_B19JidN5u_jmOD_V7drGAjWHPaBedBs0lJldUQwJ-txIFIbrO-Zyfa5-xyr1wzFFjfvmqpWGgQa5xwdwNDXP22lccQaHN445huPm93R-8T47cCRyytuqzWPpDGsdltoza0x-3i_0EFTitYe6wJYyECsUXhOGK2pOd2-f_y-H5WWfoxU41co6KrT8fWTjfCTJ2Itc4B4P-SlUXYiuDPQr8LeByH9z76"
+  },
+  "expected": {
+    "tables": {
+      "account": [
+        {
+          "id": "8niwvH3DwXnPM23O-qH6bw",
+          "name": "Checking",
+          "createdAt": "2026-12-02T16:35:44.622Z",
+          "updatedAt": "00mx6ckoku-0000-VgksZtWiGMA",
+          "isDeleted": 0
+        },
+        {
+          "id": "8ownSq1y335eAta5yiAANA",
+          "name": "Old",
+          "createdAt": "2026-12-02T16:35:44.626Z",
+          "updatedAt": "00mx6ckoky-0001-VgksZtWiGMA",
+          "isDeleted": 1
+        }
+      ],
+      "ledger": [
+        {
+          "id": "LcFDl5gTjVcJaz7lSK2ZUw",
+          "accountId": "8niwvH3DwXnPM23O-qH6bw",
+          "amount": -450,
+          "note": null,
+          "createdAt": "2026-12-02T16:35:44.624Z",
+          "updatedAt": "00mx6ckokw-0000-VgksZtWiGMA",
+          "isDeleted": 0
+        },
+        {
+          "id": "aHK7IA-tw1WYVfTePN0evw",
+          "accountId": "8niwvH3DwXnPM23O-qH6bw",
+          "amount": 12.5,
+          "note": "café ☕",
+          "createdAt": "2026-12-02T16:35:44.624Z",
+          "updatedAt": "00mx6ckokw-0001-VgksZtWiGMA",
+          "isDeleted": 0
+        }
+      ]
+    },
+    "meta": {
+      "hlc:time": "1796229344626",
+      "hlc:counter": "1",
+      "cursor:http://relay.test": "99",
+      "epoch:http://relay.test": "epoch-1"
+    }
+  }
+}
