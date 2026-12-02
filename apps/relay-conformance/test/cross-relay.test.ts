@@ -21,6 +21,7 @@ import { sha256Base64UrlBytes, type SyncEnvelope } from "@simplysync/protocol";
 import { CLOUDFLARE_AVAILABLE } from "./conformance/adapters";
 import {
   cleanupGoBinary,
+  launchAll,
   launchRelay,
   type LaunchedRelay,
 } from "./conformance/launch-relay";
@@ -58,7 +59,7 @@ let cf: LaunchedRelay | undefined;
 let cfDisabled: LaunchedRelay | undefined;
 
 beforeAll(async () => {
-  [go, goAdmin, goDisabled, goLimited] = await Promise.all([
+  [go, goAdmin, goDisabled, goLimited] = await launchAll([
     launchRelay({ RATE_LIMIT_ENABLED: "false" }),
     launchRelay({
       RATE_LIMIT_ENABLED: "false",
@@ -72,7 +73,7 @@ beforeAll(async () => {
     launchRelay({ RATE_LIMIT_ENABLED: "true", RATE_LIMIT_CREATE: "5" }),
   ]);
   if (CLOUDFLARE) {
-    [cf, cfDisabled] = await Promise.all([
+    [cf, cfDisabled] = await launchAll([
       launchCloudflareRelay(),
       launchCloudflareRelay({ RELAY_DISABLED: "true" }),
     ]);

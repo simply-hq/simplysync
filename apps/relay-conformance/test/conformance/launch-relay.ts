@@ -95,6 +95,25 @@ export async function getFreePort(): Promise<number> {
   throw new Error("Could not find a free port in 20000-31999");
 }
 
+/**
+ * Promise.all for parallel boots. A rejected Promise.all leaves the hook's
+ * relay variables unassigned, so afterAll can't reach the siblings that did
+ * come up and they outlive the run; this kills them before rethrowing.
+ */
+export async function launchAll<T extends LaunchedRelay | null>(
+  launches: Array<Promise<T> | T>,
+): Promise<T[]> {
+  const settled = await Promise.allSettled(launches);
+  const failed = settled.find((r) => r.status === "rejected");
+  if (!failed) {
+    return settled.map((r) => (r as PromiseFulfilledResult<T>).value);
+  }
+  await Promise.all(
+    settled.map((r) => (r.status === "fulfilled" ? r.value?.kill() : null)),
+  );
+  throw failed.reason;
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
