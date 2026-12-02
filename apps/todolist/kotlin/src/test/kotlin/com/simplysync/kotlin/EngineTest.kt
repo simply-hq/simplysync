@@ -125,7 +125,10 @@ class EngineTest {
             if (engine.syncState.value is SyncState.Synced) return
             delay(5)
         }
-        throw AssertionError("engine did not reach Synced within ${timeoutMs}ms")
+        throw AssertionError(
+            "engine did not reach Synced within ${timeoutMs}ms; " +
+                "state=${engine.syncState.value} lastError=${engine.lastError.value}",
+        )
     }
 
     @Test
@@ -680,6 +683,73 @@ class EngineTest {
         } finally {
             engine.close()
             RelayTransportFactory.reset()
+        }
+    }
+
+    /**
+     * A relay idle at "" until armed, then serving one of this owner's events
+     * behind whatever cursor `next` picks. Arming only after the pass that
+     * setTransports launched has finished makes each later `sync()` exactly one
+     * pass, so its pull count is that pass's page count.
+     */
+    private suspend fun withScriptedPull(
+        next: (String) -> Pair<String, Boolean>,
+        body: suspend (SyncEngine, FakeRelay) -> Unit,
+    ) {
+        var armed = false
+        var armedPulls = 0
+        lateinit var event: SyncEnvelope
+        val fakeRelay = FakeRelay { after ->
+            if (!armed) return@FakeRelay RelayClient.PullResult(emptyList(), after)
+            // A hang guard, not the behaviour under test.
+            if (++armedPulls > 5_000) throw java.io.IOException("drain loop did not terminate")
+            val (cursor, hasEvents) = next(after)
+            RelayClient.PullResult(if (hasEvents) listOf(event) else emptyList(), cursor)
+        }
+        RelayTransportFactory.create = { _, _, _ -> fakeRelay }
+        val engine = localEngine()
+        try {
+            engine.ready()
+            val identity = IdentityDeriver.derive(engine.currentOwner!!.recoveryKey)
+            event = noteEnvelope(identity, "scripted", "hello", Hlc.make("peer", System.currentTimeMillis() - 1_000))
+            engine.setTransports(listOf(Transport("http://relay.test")))
+            while (fakeRelay.pullCalls == 0 || engine.syncState.value !is SyncState.Synced) delay(5)
+            armed = true
+            fakeRelay.pullCalls = 0
+            body(engine, fakeRelay)
+        } finally {
+            engine.close()
+            RelayTransportFactory.reset()
+        }
+    }
+
+    @Test
+    fun aPullCursorThatCyclesEndsThePassWithAVisibleError() = runBlocking {
+        // Every page moves the cursor, so the unchanged-cursor guard never fires;
+        // the return to "A" is what the engine refuses.
+        withScriptedPull({ after -> (if (after == "A") "B" else "A") to true }) { engine, relay ->
+            engine.sync()
+            assertEquals("-> A, A -> B, then B -> A is refused", 3, relay.pullCalls)
+            assertEquals(
+                SyncState.NotSynced("pull cursor returned to one already visited in this sync", false, null),
+                engine.syncState.value,
+            )
+        }
+    }
+
+    @Test
+    fun aPassPullsABoundedNumberOfPagesAndTheNextResumes() = runBlocking {
+        val total = 1_500
+        withScriptedPull({ after ->
+            val n = after.removePrefix("p").toIntOrNull() ?: 0
+            if (n < total) "p${n + 1}" to true else after to false
+        }) { engine, relay ->
+            engine.sync()
+            assertEquals("one pass stops at the page bound", 1_000, relay.pullCalls)
+            assertTrue("a long backlog is not an error", engine.syncState.value is SyncState.Synced)
+            relay.pullCalls = 0
+            engine.sync()
+            assertEquals("the next pass resumes: 500 pages plus the empty one", 501, relay.pullCalls)
         }
     }
 

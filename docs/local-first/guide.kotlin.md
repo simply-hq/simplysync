@@ -125,7 +125,7 @@ changing a type — is covered in [Schema evolution](./schema.md).
 
 On first run the engine mints a new owner (a fresh 12-word recovery phrase,
 stored via `secureStorage`). On later runs it loads the existing one — including
-a legacy `sf1_` key, which still derives.
+an `sf1_` key, which still derives.
 
 ### Platform drivers
 
@@ -252,7 +252,7 @@ A user's whole account derives from one secret. The engine manages it through
 ```kotlin
 val owner = engine.appOwner()    // suspend → AppOwner? (or engine.currentOwner)
 owner?.id          // public owner id used for relay routing
-owner?.recoveryKey // the secret to back up — a recovery phrase, or a legacy sf1_ key
+owner?.recoveryKey // the secret to back up — a recovery phrase, or an sf1_ key
 owner?.writeKey    // bearer token presented to the relay (a capability)
 owner?.mnemonic    // the phrase, if the owner was derived from one
 
@@ -282,8 +282,8 @@ Boot with the saved secret and sync from scratch:
 engine.restoreAppOwner(recoveryKey)               // refuses to wipe unless the relay confirms data
 
 // UX, modelled on the Simply Finance iOS app's Restore screen:
-// - Keep Restore disabled until the input looks complete (12 or 24 words, or an
-//   sf1_ key), and trim it before passing it in.
+// - Keep Restore disabled until the input looks complete (12, 15, 18, 21, or 24
+//   words, or an sf1_ key), and trim it before passing it in.
 // - When ConnectivityManager reports no network, say so up front and offer a
 //   backup file instead, rather than letting the user wait for a timeout.
 // - Flip an `isRestoring` state to show a spinner on the disabled button before

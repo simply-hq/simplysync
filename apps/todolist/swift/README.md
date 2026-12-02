@@ -89,7 +89,7 @@ pieces. It is **byte-verified** against the real JS implementation (see
     Base64URL.swift    base64url
     Crypto.swift       HMAC, HKDF (deriveBytes), SLIP-21, AES-GCM
     CanonicalJSON.swift JS-JSON.stringify-compatible canonical form (the AAD)
-    BIP39.swift        mnemonic -> entropy (+ 2048-word list in BIP39Wordlist.swift)
+    BIP39.swift        mnemonic <-> entropy, 12-word generation (+ 2048-word list in BIP39Wordlist.swift)
     Identity.swift     deriveIdentity (sf1_ + BIP39)
     Envelope.swift     encrypt / decrypt SyncEnvelope <-> SyncPayload
     HLC.swift          hybrid logical clock
@@ -126,7 +126,7 @@ verify/                host-side checks (run with swiftc, no simulator needed)
    xcodebuild -project SimplySyncDemo.xcodeproj -scheme SimplySyncDemo \
      -sdk iphonesimulator -destination 'platform=iOS Simulator,name=iPhone 16' build
    ```
-2. In the app: **Generate a new identity** (or paste a recovery phrase / legacy
+2. In the app: **Generate a new identity** (or paste a recovery phrase /
    `sf1_` key). Add todos immediately; the first launch is local-only.
 3. To sync, deploy the [Cloudflare relay](../../../docs/local-first/self-hosting.md)
    and enter its HTTPS URL in the app's relay field.
@@ -168,7 +168,7 @@ node verify/gen-xcodeproj.mjs
 ## Scope (what's intentionally minimal)
 
 - The store is real SQLite (libsqlite3) with the same schema, system columns, and
-  `_sync_*` tables as `@simplysync/engine` — but queries are **raw SQL** decoded
+  core `_sync_*` tables (`outbox`, `seen`, `deferred`, `meta`) as `@simplysync/engine` — but queries are **raw SQL** decoded
   into `Decodable` rows, not a Kysely builder.
 - Last-writer-wins per row (HLC); delete is a soft delete (`isDeleted`).
 - **Not ported:** binary blobs, the encrypted DB export/import (snapshot) format,

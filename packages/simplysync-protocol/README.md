@@ -23,7 +23,7 @@ import {
   deriveIdentity,
 } from "@simplysync/protocol";
 
-const phrase = createMnemonic(); // portable 24-word BIP39 phrase
+const phrase = createMnemonic(); // portable 12-word BIP39 phrase
 const identity = await deriveIdentity(phrase);
 
 // Native SimplySync recovery keys are supported too.

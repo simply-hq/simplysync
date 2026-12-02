@@ -24,8 +24,8 @@ Writes land in the local database and sync on their own; queries read it.
 | `engine.delete` | `(table, id, opts?) => MutationResult` | Soft-delete one row (replicating tombstone). Idempotent. |
 | `engine.deleteMany` | `(table, ids, opts?) => BatchResult` | Soft-delete many rows of one table atomically. |
 | `engine.batch` | `(ops, opts?) => BatchResult` | Many writes in one transaction, refresh, and sync. All-or-nothing. |
-| `engine.purgeDeleted` | `({ olderThanMs? }?) => { purged }` | Hard-delete tombstones past the grace window (default 30 days). |
-| `engine.purgeRows` | `(rows) => { purged }` | "Delete permanently" for specific tombstones; best-effort across devices. |
+| `engine.purgeDeleted` | `({ olderThanMs? }?) => { purged }` | Hard-delete tombstones past the grace window (default 30 days), only in a database that has never used a relay. Returns `{ purged: 0 }` once relay history exists, even after transports are detached. |
+| `engine.purgeRows` | `(rows) => { purged }` | "Delete permanently" for specific tombstones, only in a database that has never used a relay. A no-op (`{ purged: 0 }`) in a synced database. |
 | `engine.createQuery` | `((db) => Compilable<O>, opts?) => Query<O>` | Build a reusable Kysely query. Warns on a missing `isDeleted` filter unless `{ includeDeleted: true }`. |
 | `engine.loadQuery` | `(query) => Promise<readonly R[]>` | One-shot async read. |
 | `engine.getQueryRows` | `(query) => readonly R[]` | Cached snapshot (sync). |
@@ -40,7 +40,9 @@ The owner, its recovery key, and moving it between devices.
 | `engine.appOwner` | `Promise<AppOwner \| null>` | `{ id, recoveryKey, mnemonic?, writeKey }`. |
 | `engine.restoreAppOwner` | `(recoveryKey, { force? }) => Promise<void>` | Restore from an `sf1_` key or BIP39 phrase. |
 | `engine.resetAppOwner` | `({ force? }) => Promise<void>` | New owner, wipes local data. Refuses unless a relay is confirmed to hold a copy. |
-| `engine.exportDatabase` | `({ passphrase? }?) => Promise<EncryptedEnvelopeV1>` | Encrypted application-state snapshot: app rows + metadata, not outbox state or blob chunk bytes. Pause writes/sync for a self-consistent export. |
+| `engine.rekeyAppOwner` | `({ recoveryKey?, closeOldOwner? }?) => Promise<RekeyResult>` | New owner, KEEPS local data: re-seeds every relay under it, then closes the old owner where the new copy landed. `{ owner, previousOwnerId, closed }`. TypeScript only. |
+| `engine.closePreviousAppOwner` | `() => Promise<OwnerCloseResult[]>` | Retry a re-key's pending close; `[]` when none is pending. |
+| `engine.exportDatabase` | `({ passphrase? }?) => Promise<EncryptedEnvelopeV1>` | Encrypted application-state snapshot: app rows + metadata, not outbox state or blob chunk bytes. Rows and cursors are read in one SQLite transaction, so the snapshot is one committed version. |
 | `engine.importDatabase` | `(file, { recoveryKey \| passphrase }) => Promise<void>` | Restore a backup: adopts its identity and REPLACES local data. |
 
 ## Sync
@@ -74,6 +76,6 @@ Relays, sync status, and diagnostics.
 | `MutationResult` | `{ ok: true, value: { id } } \| { ok: false, error: { message } }` |
 | `AppOwner` | `{ id, recoveryKey, mnemonic?, writeKey }` |
 | `Transport` | `{ url }` |
-| `SyncEngineConfig` | `{ name, transports?, externalAppOwner?, syncIntervalMs?, autoSync?, indexes?, requestTimeoutMs? }` |
-| `SyncState` | `Initial \| IsSyncing \| IsSynced{lastSyncedAt} \| IsNotSynced{error?,status?,terminal?}` |
+| `SyncEngineConfig` | `{ name, schemaVersion?, transports?, externalAppOwner?, syncIntervalMs?, longPoll?, autoSync?, indexes?, maxEventBytes?, requestTimeoutMs? }` |
+| `SyncState` | `Initial \| IsSyncing \| IsSynced{lastSyncedAt} \| IsNotSynced{error?,kind?,status?,terminal?}` |
 | `Query<R>` | `{ sql, parameters, Row }` (the `Row` field is a phantom type carrier) |

@@ -1,8 +1,10 @@
 package main
 
 import (
+	"crypto/rand"
 	"crypto/subtle"
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"strconv"
@@ -27,6 +29,14 @@ type store struct {
 	db        *sql.DB
 	writeMu   sync.Mutex
 	maxOwners int
+	// Random id minted once per database and echoed in every pull page. A
+	// client that sees it change under the same URL knows the relay was rebuilt
+	// from nothing — including events it already pushed and marked delivered,
+	// which the time-anchored seq alone cannot reveal — and re-seeds. Read once
+	// after migrate; it never changes while the process runs.
+	epoch string
+	// Open long-poll pulls, woken when a push lands for their owner.
+	waiters *ownerWaiters
 }
 
 func openStore(dataDir string) (*store, error) {
@@ -40,7 +50,7 @@ func openStore(dataDir string) (*store, error) {
 	if err := db.Ping(); err != nil {
 		return nil, err
 	}
-	return &store{db: db}, nil
+	return &store{db: db, waiters: newOwnerWaiters()}, nil
 }
 
 func (s *store) close() { _ = s.db.Close() }
@@ -113,6 +123,21 @@ func (s *store) migrate() error {
 	s.db.Exec(`insert or ignore into relay_meta (key, value) values ('owner_count', 0)`)
 	s.db.Exec(`update relay_meta set value = (select count(*) from owners)
 		where key = 'owner_count' and value < (select count(*) from owners)`)
+
+	// Database identity (see store.epoch). 53 random bits so the value stays an
+	// exact integer in every JSON consumer; a restore from backup keeps the old
+	// epoch on purpose — that log is continuous with what clients already hold.
+	var seed [8]byte
+	if _, err := rand.Read(seed[:]); err != nil {
+		return err
+	}
+	s.db.Exec(`insert or ignore into relay_meta (key, value) values ('epoch', ?)`,
+		int64(binary.BigEndian.Uint64(seed[:])>>11))
+	var epoch int64
+	if err := s.db.QueryRow(`select value from relay_meta where key = 'epoch'`).Scan(&epoch); err != nil {
+		return err
+	}
+	s.epoch = strconv.FormatInt(epoch, 10)
 	return nil
 }
 
@@ -368,6 +393,20 @@ func (s *store) pushEvents(cfg Config, ownerID string, events []incomingEvent) p
 	if err := tx.QueryRow(`select value from relay_meta where key = 'event_seq'`).Scan(&seq); err != nil && err != sql.ErrNoRows {
 		return pushOutcome{rejected: pushStoreFailed}
 	}
+	// Never mint a seq below the push time in ms. Clients keep `seq > cursor`
+	// per relay URL, so a relay rebuilt from nothing (lost volume, fresh deploy)
+	// or restored from an older backup restarts its counter BELOW cursors it
+	// already handed out, and every device holding one silently receives
+	// nothing until the counter climbs past it again. Anchoring the counter to
+	// wall-clock time makes a rebuilt relay's first seqs exceed any cursor an
+	// earlier incarnation issued, so those devices resume on their next pull.
+	// Only wall-clock needs to outrun the event rate (1000 events/s sustained
+	// would let the counter lead time); it is max()ed, so a clock that steps
+	// backwards leaves the counter where it was. Mirrors the Cloudflare relay's
+	// reserveSeqRange.
+	if now := time.Now().UnixMilli(); seq < now {
+		seq = now
+	}
 
 	stmt, err := tx.Prepare(
 		`insert or ignore into events
@@ -445,6 +484,10 @@ func (s *store) pushEvents(cfg Config, ownerID string, events []incomingEvent) p
 	}
 	if err := tx.Commit(); err != nil {
 		return pushOutcome{rejected: pushStoreFailed}
+	}
+	// Committed and visible to a fresh query: release the owner's open pulls.
+	if accepted > 0 {
+		s.waiters.notify(ownerID)
 	}
 	return pushOutcome{accepted: accepted, duplicate: duplicate}
 }

@@ -144,6 +144,11 @@ for (const adapter of implementations()) {
       const tail = await pull(base(), who, body.nextCursor);
       expect(tail.events).toEqual([]);
       expect(tail.nextCursor).toBe(body.nextCursor);
+      // Every page names the relay database it came from, and that name holds
+      // across pulls — a client compares it to detect a rebuilt relay.
+      expect(typeof body.epoch).toBe("string");
+      expect(body.epoch).not.toBe("");
+      expect(tail.epoch).toBe(body.epoch);
     });
 
     test("pull pages are ordered and a later cursor never re-returns earlier events", async () => {
@@ -585,6 +590,9 @@ for (const adapter of implementations()) {
         // restore from before this owner existed: the device still holds the
         // recovery key, the relay holds nothing.
         const { who, events } = await seed(base());
+        // A second device's position on the relay as it was before the wipe.
+        const before = await pull(base(), who);
+        const staleCursor = before.nextCursor;
 
         const wiped = await adapter.launchEmpty();
         try {
@@ -596,6 +604,20 @@ for (const adapter of implementations()) {
           expect(await eventIds(wiped.baseUrl, who)).toEqual(
             events.map((event) => event.eventId),
           );
+
+          // The second device never saw the 404: by the time it pulls, the
+          // re-seed has recreated the owner, so it asks for `seq > staleCursor`
+          // with a cursor from the OLD counter. A rebuilt relay must number its
+          // events above every cursor an earlier incarnation handed out, or
+          // this device reports "synced" while receiving nothing.
+          const resumed = await pull(wiped.baseUrl, who, staleCursor);
+          expect(resumed.events.map((event) => event.eventId)).toEqual(
+            events.map((event) => event.eventId),
+          );
+          // ...and the page says it is a different database, which is how a
+          // client learns that events it pushed before the wipe are gone too.
+          expect(resumed.epoch).not.toBe("");
+          expect(resumed.epoch).not.toBe(before.epoch);
         } finally {
           await wiped.kill();
         }

@@ -41,7 +41,13 @@ Re-pushing is harmless because relays deduplicate `(ownerId, eventId)`.
 - defer authenticated future-version, unknown-table, or temporarily future-HLC
   events in `_sync_deferred`;
 - apply a supported row only when its HLC is **strictly newer** than the local
-  row's `updatedAt`, then record the event in `_sync_seen`.
+  row's `updatedAt`, then record the event in `_sync_seen`;
+- with more than one relay configured, queue every other device's event for
+  the relays it was *not* pulled from (the sealed envelope goes into the
+  outbox as-is, acknowledged for its source). Relays never talk to each other,
+  so this is what makes a set of relays converge; a device's own events are
+  already queued for every relay. (TypeScript engine; the native ports keep a
+  push-cursor outbox and do not forward yet.)
 
 The page's applies/deferred writes and seen markers commit together. Only after
 that commit does the engine persist the relay's `nextCursor`, so a crash re-pulls
@@ -50,9 +56,19 @@ the engine deliberately treats it as opaque. The seen-set is capped at 50k by
 retaining the lexicographically greatest event IDs; LWW application remains
 idempotent if an event is ever replayed.
 
-**Poll cadence & backoff.** The relay is plain HTTP with no server push, so the
-engine polls (`syncIntervalMs`, default 5s) and also syncs on local writes and on
-web focus/online. After a *terminal* failure (400/401/403/413) it backs the
+**Poll cadence, long-poll & backoff.** The relay is plain HTTP with no server
+push, so the engine polls (`syncIntervalMs`, default 60 s) and also syncs on
+local writes and on web focus/online. A relay that can hold a pull open says so
+on every pull response (`x-simplysync-max-wait`, seconds; the Go relay does,
+Cloudflare does not); the periodic pass then asks the first configured relay to
+`wait` up to 20 s for new events and the next pass follows at once, so another
+device's change lands within a round trip. A local write or an explicit
+`sync()` cuts the wait short. Against a relay that advertises nothing, a change
+made on another device shows up on the next poll, write, or focus — set a
+shorter interval if the app needs faster cross-device updates there.
+`longPoll: false` turns the held-open pull off. (Long-polling is TypeScript
+engine only; the Swift and Kotlin engines poll every `syncIntervalMs`, also
+60 s by default.) After a *terminal* failure (400/401/403/413) it backs the
 poller off to 5 minutes so it doesn't hammer a relay that's rejecting the batch —
 while still retrying immediately on focus/online/write. A `429` also uses the
 five-minute backoff but remains nonterminal; network and 5xx failures retry at
@@ -110,7 +126,7 @@ streamKey =           HKDF-Expand(PRK, "stream-key",  32)
 **Mnemonic → SLIP-21** with SimplySync's fixed labels:
 
 ```
-entropy   = mnemonicToEntropy(mnemonic)                    // 32 bytes
+entropy   = mnemonicToEntropy(mnemonic)                    // 16–32 bytes (12–24 words)
 node0     = HMAC-SHA512("Symmetric key seed", entropy)     // SLIP-21 master
 node(lbl) = HMAC-SHA512(parent[0:32], 0x00 || lbl)         // per path element
 slip21(p) = node(...p)[32:64]
@@ -209,8 +225,19 @@ Body: { "ownerId": string, "events": SyncEnvelope[] }
 
 ```
 ?ownerId=<id>&after=<cursor>&limit=<n>   (Bearer auth)
-→ 200 { "events": SyncEnvelope[], "nextCursor": string }
+→ 200 { "events": SyncEnvelope[], "nextCursor": string, "epoch": string }
 ```
+
+- `wait=<seconds>` (Go relay) holds an empty pull open until a push lands for
+  the owner or the wait expires, capped by `MAX_PULL_WAIT_SECONDS` (default
+  25, `0` disables). The cap is advertised on every pull response as
+  `x-simplysync-max-wait`; a relay that sends no header is polled as before.
+- `epoch` names the relay's database: a random id minted once when the
+  database is created (Go: `relay_meta`, Cloudflare: migration 0004). It
+  changes only when the relay is rebuilt from nothing, and every engine stores
+  it per relay (`epoch:<url>`) to detect that — see [relay
+  reset](#the-relays-data-is-reset-or-lost). Older relays omit it; engines
+  then rely on the 404 and `/v1/status` checks alone.
 
 - Keyset pagination: parse `after` as the relay-issued sequence, then
   `WHERE owner_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?`. An empty or legacy
@@ -240,9 +267,14 @@ Body: { "ownerId": string, "streamIds": string[] }
 - Idempotent — unknown or already-compacted `streamIds` are a no-op. Each id
   must match the sealed form (base64url, 22 chars) or the request is `400`;
   more than `MAX_STREAMS_PER_COMPACT` ids → `413`.
-- The engine calls this from its durable purge queue after `purgeDeleted()` /
-  `purgeRows()`, batching ids and retrying every relay that hasn't acked, so a
-  relay that was down still gets the purge on a later sync.
+- In a synced database the engine never calls this for new deletes:
+  `purgeDeleted()` and `purgeRows()` return `{ purged: 0 }` once relay history
+  exists, so nothing is enqueued. The TypeScript engine still drains its
+  durable purge queue (`_sync_purge`) on every sync, batching ids and retrying
+  every relay that hasn't acked, but the only entries are ones written before
+  that guard existed (or by a database that hard-purged before it ever used a
+  relay). The Swift and Kotlin engines never call this endpoint. Tombstones
+  stay on the relay by design; see Known limitations below.
 
 ### `POST /v1/owner/close` — retire a leaked recovery phrase
 
@@ -259,15 +291,15 @@ Body: { "ownerId": string }
 - Idempotent: closing a closed owner returns `200` with zero counts. Unknown
   owner → `404`, and close never creates one.
 - It cannot un-leak anything. Whoever holds the phrase may already have pulled
-  and decrypted the log. Close is the last step of a re-key: create a new
-  phrase, re-encrypt local data under it, push to the new owner, then close
-  the old one. Each device keeps the full dataset locally, so closing first is
-  also safe when speed matters more.
+  and decrypted the log. Close is the last step of a re-key, which the
+  TypeScript engine runs as one call, `engine.rekeyAppOwner()` — see
+  […my recovery phrase leaks?](#my-recovery-phrase-leaks).
 - Anyone holding the token can call it, the attacker included. That costs the
   user a re-key, never data.
 - The engine treats a `410` as a terminal `badRequest` failure carrying
   `status: 410`; it does not re-upload the way it does after a wiped relay.
-  Apps should prompt for the new phrase.
+  Apps should prompt for the new phrase. Some relays predate this endpoint and
+  answer `404`, which looks like an unknown owner.
 
 ### `PUT` / `GET` / `HEAD /v1/blobs/:hash` — blob chunks
 
@@ -317,15 +349,27 @@ liveness via `/health`.
 
 ### Two different orders
 
-The relay's monotonic server `seq` is only a skip-proof pagination order. The
-engine still sets `eventId = payload.hlc`, and that HLC is the conflict order.
+The relay's monotonic server `seq` is only a skip-proof pagination order (it is
+also never below the push time in milliseconds, so a rebuilt relay cannot
+re-issue a cursor an earlier deployment already handed out — see
+[relay reset](#the-relays-data-is-reset-or-lost)). The engine still sets
+`eventId = payload.hlc`, and that HLC is the conflict order.
 Correctness comes from authenticated clients applying row-level LWW, not from
 the order in which the relay returns events.
 
-The monotonic cursor is a relay contract. The engine stores it opaquely and
-checks only whether `nextCursor` differs from the previous string; it does not
-prove numeric forward progress. A custom relay that regresses or oscillates its
-cursor can cause replay or an indefinitely draining sync call.
+The monotonic cursor is a relay contract. The engine stores it opaquely, so it
+cannot prove forward progress; it bounds each pass instead. Within one sync
+pass, per relay, the drain stops when a page is empty or leaves the cursor
+unchanged, refuses a page whose `nextCursor` is one the pass already moved past
+(a regressing or cycling relay) and reports it as a non-terminal `serverError`
+without applying the page or recording that cursor, and stops after 1,000 pages
+either way. The next pass resumes from the stored cursor, so an honest backlog
+larger than one pass still drains, just over several passes. What the bound does
+not catch: a relay that regresses to a cursor this pass has not seen (for
+example, back to `""` at the start of a later pass) makes the engine re-pull
+events it already holds. Those are skipped by `_sync_seen` or re-applied as LWW
+no-ops, so the cost is traffic, not correctness. Every engine (TypeScript,
+Swift, Kotlin) applies the same rules.
 
 ## Go relay
 
@@ -431,7 +475,11 @@ in [SECURITY.md](../../SECURITY.md).
 ## Extending the protocol — guidelines
 
 - **Versioning:** `SyncEnvelope.version` and `SyncPayload.schemaVersion` default
-  to `1`. Additive tables/columns stay on version 1. If payload meaning changes,
+  to `1`. Additive tables/columns stay on version 1. A build that meets a column it
+  does not know applies the row without it; the TypeScript engine also retains
+  the payload, and the boot sweep after the upgrade that adds the column fills
+  it in (a strictly newer local version of the row supersedes the retained
+  values instead). The Swift and Kotlin engines drop the unknown value. If payload meaning changes,
   bump the engine config's `schemaVersion`; older clients durably defer the
   opaque payload, and an upgraded client replays it after declaring support.
   Bump and branch rather than mutating meaning in place — old envelopes live
@@ -468,36 +516,45 @@ Note what the re-seed carries: **current rows, not history**. A relay holding
 42 events over 2 rows comes back with 2. Older revisions are gone for good —
 they were never a backup.
 
-**The gap: a peer that never sees the 404.** Detection is per device, and it
-needs that device to pull while the account is still missing. If another device
-syncs first, its re-seed recreates the owner, and every peer that pulls
-afterwards gets a normal `200` with an empty page — no 404, no repair. Those
-peers keep a cursor from before the wipe, while the relay's `seq` counter
-restarted from 0 and the re-seed only pushed it back up to the current-row count.
-`where seq > cursor` matches nothing, so **the peer silently stops receiving —
-reporting "synced" the whole time.** It resumes only once the relay has issued
-more `seq` than it ever had before the wipe, and everything in the gap is lost to
-that device. Its own writes still push normally, so the divergence is one-way:
-the re-seeded device sees the stale one, not the reverse.
+**The peer that never sees the 404.** Detection is per device, and it needs
+that device to pull while the account is still missing. If another device syncs
+first, its re-seed recreates the owner, and every peer that pulls afterwards
+gets a normal `200` — no 404, no repair. Those peers keep a cursor from before
+the wipe and ask for `seq > cursor`. Both reference relays guard this case:
+the `seq` counter never falls below the push time in milliseconds, so a relay
+rebuilt from nothing (or restored from an older backup) numbers its first events
+above every cursor an earlier incarnation handed out, and the stale peer
+receives the whole re-seed on its next pull. The conformance suite pins it
+("a wiped relay forgets the owner…"). A custom relay that restarts its counter
+from 0 strands such a peer: `seq > cursor` matches nothing, and it **reports
+"synced" while receiving nothing** until the counter climbs past its cursor.
 
-The `/v1/status` backstop doesn't cover this. It re-seeds on `headSeq` behind the
-local cursor, but only when `account.events` is `0` — and a re-seeded relay has
-events. (That guard is deliberate: stream compaction can legitimately lower
-`headSeq`, and treating it as loss would re-seed healthy relays.) It is also
-reached only through `getRelayStatuses()`, which is a UI call, not part of the
-sync loop.
+What the counter cannot repair: events the stale peer pushed before the wipe
+that nobody had pulled yet. They are gone from the relay, and the peer already
+recorded them as delivered, so it won't push them again. That is what the
+pull page's `epoch` is for: the reference relays echo their database identity
+on every pull, every engine remembers it per relay, and a different value under
+the same URL is treated exactly like a pull 404 after an advanced cursor — the
+engine forgets the relay and re-seeds its current rows, which include those
+events. A relay restored from an older backup keeps its epoch on purpose (that
+log is continuous with what clients hold), so only the counter rule applies
+there.
 
-**Recovery for a stranded device: give the relay a new base URL** — a new
-hostname, or just a path prefix like `https://relay.example.com/v2`. Every key
-in `_sync_meta` is scoped by base URL, so a new one starts from an empty cursor
-and re-seeds. Treat the URL as an opaque key: even a trailing-slash difference
-counts as a different relay.
+The `/v1/status` backstop re-seeds on `headSeq` behind the local cursor, but
+only when `account.events` is `0` — a re-seeded relay has events. (That guard is
+deliberate: stream compaction can legitimately lower `headSeq`, and treating it
+as loss would re-seed healthy relays.) It is also reached only through
+`getRelayStatuses()`, which is a UI call, not part of the sync loop.
 
-Two resets that are **safe**: deleting event rows while keeping `relay_meta`
-(the `seq` counter keeps climbing, so no cursor can be stranded), and the relay's
-own [compaction](#compaction), which never reuses a `seq`. Only discarding the
-counter — a deleted database file, a fresh deploy, a restore from an older
-backup — can strand a peer.
+**Manual recovery for any stranded device: give the relay a new base URL** — a
+new hostname, or just a path prefix like `https://relay.example.com/v2`. Every
+key in `_sync_meta` is scoped by base URL, so a new one starts from an empty
+cursor and re-seeds. Treat the URL as an opaque key: even a trailing-slash
+difference counts as a different relay.
+
+Two resets that are **safe** on any relay: deleting event rows while keeping
+`relay_meta` (the `seq` counter keeps climbing, so no cursor can be stranded),
+and the relay's own [compaction](#compaction), which never reuses a `seq`.
 
 ### …I lose my recovery phrase?
 
@@ -508,6 +565,73 @@ forever. It is not lost while you still have one working device, though: each
 device keeps the phrase in platform secure storage and can display it again
 (in the TodoList clients, **⋯ → Show recovery key**). Losing the phrase *and*
 every device is the one unrecoverable case.
+
+### …my recovery phrase leaks?
+
+Move the data to a new phrase and close the old owner. On one device, after it
+has synced:
+
+```ts
+const { owner, closed } = await engine.rekeyAppOwner();
+// owner.recoveryKey is the new phrase — show it; it is now the only credential.
+// closed: one { url, outcome } per relay: "closed" | "notFound" | "pending" | "failed"
+```
+
+`rekeyAppOwner` keeps every local row and tombstone, adopts a new identity
+(minted, or `{ recoveryKey }`), and forgets the old owner's delivery state —
+outbox, per-relay acknowledgements, and every relay's `cursor:`, `push:`,
+`backfill:` and `epoch:` keys. With the `backfill:` markers gone, the next pass
+re-seeds every configured relay through the same backfill a
+[wiped relay](#the-relays-data-is-reset-or-lost) gets: one upsert per current
+row, under the new owner. Unsent edits are rows, so they travel with it.
+Events this build kept opaque (tables or columns from a newer app version)
+cannot be rebuilt from rows, so they are queued as-is.
+
+Then, unless `{ closeOldOwner: false }`, it closes the old owner
+(`POST /v1/owner/close`) on each relay that has accepted the new owner's copy —
+its backfill ran and nothing is left to send it. A relay that is unreachable or
+still uploading is reported `pending` and keeps the old owner's data. The old
+credential stays in secure storage (`<name>:retiringOwner`) until every
+configured relay answers `closed` (a `410` counts) or `notFound`; the app
+retries with `engine.closePreviousAppOwner()`, and boot retries on its own when
+transports are configured and `autoSync` is on. A pending close never blocks
+the local switch, and nothing is deleted on a relay that lacks the new copy.
+
+**Other devices** still hold the old phrase. Once the old owner is closed they
+get the terminal `410` error; restore the new phrase there with
+`restoreAppOwner`. Restore replaces local data, so let every other device sync
+*before* re-keying: an edit a device makes after the close can only reach the
+new owner if that device keeps its rows, which `rekeyAppOwner({ recoveryKey:
+newPhrase })` does (it re-seeds under the same new owner; LWW settles the
+overlap).
+
+**Crash safety.** Secure storage and SQLite cannot share a transaction, so the
+writes are ordered so that every stopping point boots into a consistent state:
+
+| Stops after | Next boot |
+| --- | --- |
+| Validation only | Nothing changed. |
+| Old credential saved as `retiringOwner` | Old owner, data and delivery state intact. The retiring credential names the current owner, so it is dropped, never closed. |
+| Delivery state reset (rows kept) | Old owner. Every relay is re-seeded under it, which the relays dedupe by event id. The re-key did not happen; the new phrase was never shown. |
+| New credential saved | New owner on an already-reset database: the backfill re-seeds the new owner, then the pending close runs per relay. |
+| Re-seed or close partly done | The same: re-seed continues, close retries until every relay has answered. |
+| All closed, credential not yet forgotten | The close is repeated (idempotent, `200` with zero counts or `410`) and the credential removed. |
+
+While the two writes are apart the engine has no identity, so no sync pass can
+seal, push, or record delivery; the reset runs again in the same turn as the
+switch to drop anything a pass already in flight wrote.
+
+**What re-keying cannot do.** Anyone who already pulled the old log keeps it
+and the old phrase decrypts it forever — close deletes only the relays' copies.
+Blob chunks are AEAD-bound to the old `ownerId` and stored under it, and the
+engine does not manage them, so close deletes them with no copy under the new
+owner. An app that stores blobs mints the phrase first (`createMnemonic()`),
+re-uploads each blob under `deriveIdentity(phrase)` and updates its manifest
+row, then calls `rekeyAppOwner({ recoveryKey: phrase })`. With
+`closeOldOwner: false` the engine forgets the old credential and never closes
+that owner. Events still quarantined for a future clock (at most five minutes)
+are not carried; let the device catch up first. A relay not configured at
+re-key time is re-seeded when it is added but never closed by the engine.
 
 ### …I lose every device, but the relay is intact?
 
@@ -521,6 +645,15 @@ Last write wins by HLC, and the unit is the **whole row**, not the field. If one
 device edits a note's title and the other edits its body, the row with the
 greater HLC replaces the other outright — the losing device's edit to the *other*
 column is gone. `compareHlc` is the only tiebreaker; there is no merge.
+
+One deliberate exception to "the whole row replaces": a payload value of `NULL`
+in a column whose type does not allow `NULL` is skipped on apply rather than
+written (`projectRow` in `store.ts`). Such a value means "this column was never
+set on the writing device" — typically a row created before the column existed —
+so a device that already holds a real value keeps it. The cost is that two
+devices applying the same event can briefly differ in that column: a device
+without the row stores `NULL`, a device with an older value keeps it. The next
+full-row write from either device converges them.
 
 ### …a device's clock is wrong?
 
@@ -542,9 +675,25 @@ what the design guarantees; availability is what self-hosting is for.
 
 - Row-level LWW only; no field-level merge or richer CRDTs.
 - Single owner per client; no sharing/multi-owner yet.
-- No transport compression or batching backpressure beyond the push/pull caps.
+- Pull responses are gzip-compressed when the client accepts it (Go relay
+  explicitly, Cloudflare at the edge); pushes are not compressed, and there is
+  no batching backpressure beyond the push/pull caps.
+- Tombstones are retained by design in a synced database, locally and on the
+  relay (compaction keeps the newest event per row, which is the tombstone).
+  A row may only disappear because an authenticated event with a higher HLC
+  says so; a rule like "the event is absent, so drop the row" would let a
+  withholding relay, a long-offline device, a re-seed after a relay wipe, or a
+  restored backup resurrect or destroy data. A tombstone carries the row's
+  full last content, so deleted content stays in the local database and,
+  encrypted, on the relay. Estimated cost: roughly 0.6–1 KB per tombstone on
+  the relay, on the order of 1 MB per 1,000 deleted rows, against a default
+  per-owner quota of 1 GiB.
 - Blob chunks are never auto-deleted: reclaiming bytes from a soft-deleted
-  manifest needs an offline relay GC pass. Out of scope for v1.
+  manifest needs an offline relay GC pass. Out of scope for v1. Unreclaimed
+  chunks are a larger source of growth than tombstones.
 - Relay auth is a bearer capability; rotating the write key in place is not
-  implemented. A leaked phrase is handled by moving to a new phrase and closing
-  the old owner (`POST /v1/owner/close`).
+  implemented. A leaked phrase is handled by moving to a new owner:
+  `rekeyAppOwner()` in the TypeScript engine (the Swift and Kotlin ports do not
+  have it yet). It re-seeds current rows, not history, cannot reach data
+  already pulled with the old phrase, and leaves blobs to the app
+  ([details](#my-recovery-phrase-leaks)).

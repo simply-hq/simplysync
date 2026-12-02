@@ -214,6 +214,29 @@ export interface AppOwner {
  * compatibility with integrations built before {@link AppOwner.recoveryKey}
  * became the canonical credential field.
  */
+/**
+ * One relay's answer to closing a re-keyed-away owner.
+ * - `closed`: the relay deleted the old owner's data (or had already closed it).
+ * - `notFound`: the relay never held the old owner — or predates the close
+ *   endpoint; either way there is nothing more to retry.
+ * - `pending`: not attempted, because this relay has not yet accepted the new
+ *   owner's copy (unreachable, or still uploading).
+ * - `failed`: the close request itself failed; `message` says how.
+ */
+export interface OwnerCloseResult {
+  readonly url: string;
+  readonly outcome: "closed" | "notFound" | "pending" | "failed";
+  readonly message?: string;
+}
+
+export interface RekeyResult {
+  /** The new owner. Its `recoveryKey` is now the only credential. */
+  readonly owner: AppOwner;
+  readonly previousOwnerId: string;
+  /** One entry per configured relay; empty when `closeOldOwner` is false. */
+  readonly closed: readonly OwnerCloseResult[];
+}
+
 export type ExternalAppOwner =
   | AppOwner
   | (Omit<AppOwner, "recoveryKey" | "mnemonic"> & {
@@ -270,6 +293,14 @@ export interface SyncEngineConfig {
   readonly externalAppOwner?: ExternalAppOwner | null;
   /** Poll interval (ms) for pulling remote changes. Default 60000. */
   readonly syncIntervalMs?: number;
+  /**
+   * Hold the periodic pull open on the first configured relay when that relay
+   * supports it (it advertises `x-simplysync-max-wait`), so another device's
+   * change arrives within about a second instead of on the next poll. Local
+   * writes and explicit `sync()` calls interrupt the wait. Relays without
+   * support are polled on `syncIntervalMs` as before. Default: on.
+   */
+  readonly longPoll?: boolean;
   /**
    * Set `false` to stop the engine scheduling sync for itself: no poll timer,
    * and no opportunistic pass after a local write, at boot, when transports
@@ -513,6 +544,42 @@ export interface SyncEngine<S extends SchemaDefinition> {
    * `{ force: true }` once the user has confirmed.
    */
   resetAppOwner(options?: { force?: boolean }): Promise<void>;
+  /**
+   * Move this device's data to a NEW owner — the response to a leaked
+   * recovery key or phrase. Unlike reset/restore/import, every local row and
+   * tombstone is kept: the engine adopts the new credential, forgets its
+   * delivery state, and re-seeds every configured relay with the current rows
+   * under the new owner. Unsent edits are rows, so they travel too. Nothing
+   * reloads; `appOwner` resolves to the new owner afterwards.
+   *
+   * `recoveryKey` supplies the new credential; by default a fresh BIP39 phrase
+   * is minted. The returned `owner.recoveryKey` is the only credential from
+   * now on — show it to the user.
+   *
+   * With `closeOldOwner` (default `true`) the old owner is then closed
+   * (`POST /v1/owner/close`) on each relay that has accepted the new owner's
+   * copy, and `closed` reports each relay. A relay that is unreachable or has
+   * not caught up yet is reported `pending` (or `failed` if the close request
+   * itself failed) and the old credential stays in secure storage until
+   * {@link closePreviousAppOwner} — also run at boot when sync is automatic —
+   * closes it everywhere. Devices still on the old credential get `410` after
+   * the close; restore the new credential there.
+   *
+   * Refuses, changing nothing, when `externalAppOwner` supplies the identity,
+   * when the new credential is the current one, or when an earlier re-key's
+   * close is still pending.
+   */
+  rekeyAppOwner(options?: {
+    recoveryKey?: string;
+    closeOldOwner?: boolean;
+  }): Promise<RekeyResult>;
+  /**
+   * Finish closing the owner an earlier {@link rekeyAppOwner} moved away from:
+   * sync, then close it on every configured relay that holds the new owner's
+   * copy. Returns `[]` when no close is pending. The old credential is
+   * forgotten once every configured relay reports `closed` or `notFound`.
+   */
+  closePreviousAppOwner(): Promise<OwnerCloseResult[]>;
   /**
    * Build an encrypted, portable full-database snapshot (every table + the
    * recovery key/phrase + sync cursors) — the file a user carries to a new main

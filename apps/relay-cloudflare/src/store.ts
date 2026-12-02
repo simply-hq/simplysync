@@ -52,6 +52,7 @@ export interface Env {
   MAX_OWNERS: string;
   MAX_STREAMS_PER_COMPACT?: string;
   RELAY_DISABLED: string;
+  WRITE_LIMIT_SCOPE?: string;
 }
 
 export interface Config {
@@ -66,6 +67,13 @@ export interface Config {
   maxOwners: number;
   maxStreamsPerCompact: number;
   relayDisabled: boolean;
+  /**
+   * "owner" (default): one write budget per owner, so a leaked key can't hammer
+   * writes. "owner-ip": one budget per (owner, client IP), for deployments where
+   * one key is shared by unrelated people (anonymous channels), so one member's
+   * flood throttles that member instead of everyone sharing the key.
+   */
+  writeLimitScope: "owner" | "owner-ip";
 }
 
 export function readConfig(env: Env): Config {
@@ -82,6 +90,7 @@ export function readConfig(env: Env): Config {
     maxOwners: readPositiveInt(env.MAX_OWNERS, 100000),
     maxStreamsPerCompact: readPositiveInt(env.MAX_STREAMS_PER_COMPACT, 1000),
     relayDisabled: env.RELAY_DISABLED === "true",
+    writeLimitScope: env.WRITE_LIMIT_SCOPE === "owner-ip" ? "owner-ip" : "owner",
   };
 }
 
@@ -421,6 +430,16 @@ export interface SeqRange {
  * collide, and the counter only ever increases — a cursor is never reused, even
  * after Compaction deletes the row that consumed it. Events take positions in
  * the range by index; duplicates just leave a harmless gap.
+ *
+ * The counter never falls below the push time in ms. Clients keep `seq > cursor`
+ * per relay URL, so a database rebuilt from nothing or restored from an older
+ * backup restarts the counter BELOW cursors it already handed out, and every
+ * device holding one silently receives nothing until the counter climbs past
+ * it again. Anchoring to wall-clock time makes a rebuilt relay's first seqs
+ * exceed any cursor an earlier incarnation issued, so those devices resume on
+ * their next pull. Only wall-clock needs to outrun the event rate (1000 events/s
+ * sustained would let the counter lead time); max() keeps a backwards clock
+ * step from lowering it. Mirrors the Go relay's pushEvents.
  */
 export async function reserveSeqRange(
   db: D1Database,
@@ -428,9 +447,9 @@ export async function reserveSeqRange(
 ): Promise<SeqRange> {
   const seqRow = await db
     .prepare(
-      `update relay_meta set value = value + ? where key = 'event_seq' returning value`,
+      `update relay_meta set value = max(value, ?) + ? where key = 'event_seq' returning value`,
     )
-    .bind(count)
+    .bind(Date.now(), count)
     .first<{ value: number }>();
   const base = (seqRow?.value ?? count) - count;
   return { base, high: base + count };
@@ -496,6 +515,13 @@ async function insertAndCharge(
 export interface EventPage {
   readonly events: SyncEnvelope[];
   readonly nextCursor: string;
+  /**
+   * Random id minted once per database (migration 0004) and echoed on every
+   * pull. A client that sees it change under the same URL knows the relay was
+   * rebuilt from nothing — including events it already pushed and marked
+   * delivered, which the time-anchored seq alone cannot reveal — and re-seeds.
+   */
+  readonly epoch: string;
 }
 
 export async function listEvents(
@@ -508,15 +534,18 @@ export async function listEvents(
   // Cursor is a monotonic seq. A legacy HLC-string cursor parses to 0 -> the
   // client re-pulls once (deduped client-side) then advances on seq.
   const afterSeq = Number.isFinite(Number(after)) ? Number(after) : 0;
-  const { results } = await env.DB.prepare(
-    `select seq, envelope_json from events
-       where owner_id = ? and seq > ?
-       order by seq asc limit ?`,
-  )
-    .bind(ownerId, afterSeq, limit)
-    .all<{ seq: number; envelope_json: string }>();
-
-  const rows = results ?? [];
+  // One D1 round trip for the page and the epoch; pull is the hot path.
+  const [page, epochRow] = await env.DB.batch([
+    env.DB.prepare(
+      `select seq, envelope_json from events
+         where owner_id = ? and seq > ?
+         order by seq asc limit ?`,
+    ).bind(ownerId, afterSeq, limit),
+    env.DB.prepare(`select value from relay_meta where key = 'epoch'`),
+  ]);
+  const rows = (page?.results ?? []) as { seq: number; envelope_json: string }[];
+  const epochValue = (epochRow?.results?.[0] as { value?: number } | undefined)?.value;
+  const epoch = epochValue === undefined ? "" : String(epochValue);
   // Bound the response page by bytes as well as count: at the 256 KiB/event max
   // the count cap alone lets one page reach hundreds of MiB, doubling during
   // JSON.stringify. Stop after at least one row so the pull always advances;
@@ -530,7 +559,7 @@ export async function listEvents(
     accumulated += row.envelope_json.length;
     if (maxBytes > 0 && accumulated >= maxBytes) break;
   }
-  return { events, nextCursor: String(cursor) };
+  return { events, nextCursor: String(cursor), epoch };
 }
 
 // -----------------------------------------------------------------------------

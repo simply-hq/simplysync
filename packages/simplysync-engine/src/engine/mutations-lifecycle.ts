@@ -26,6 +26,8 @@ import type {
   DbSnapshot,
   MutationOptions,
   MutationResult,
+  OwnerCloseResult,
+  RekeyResult,
   SchemaDefinition,
   SyncEngineConfig,
   SyncEngineDeps,
@@ -415,6 +417,9 @@ export function createLifecycle(
   // Its value is now a generic recovery credential: either an `sf1_` key or a
   // BIP39 phrase.
   const mnemonicKey = `${config.name}:mnemonic`;
+  // The credential of an owner this device re-keyed away from, kept only until
+  // every configured relay has closed it (rekeyAppOwner).
+  const retiringKey = `${config.name}:retiringOwner`;
 
   const appOwnerFromIdentity = (identity: LocalFirstIdentity): AppOwner => ({
     id: identity.ownerId,
@@ -536,6 +541,11 @@ export function createLifecycle(
       if (state.transports.length > 0) {
         void relay.sync().catch(() => undefined);
         relay.startPolling();
+        // Finish a re-key's close that a crash or an unreachable relay left
+        // pending. Explicit-only mode leaves that to the app.
+        if (config.autoSync !== false) {
+          void closePreviousAppOwner().catch(() => undefined);
+        }
       }
       // Sync promptly when the app regains focus / connectivity (web).
       const target = globalThis as unknown as {
@@ -702,6 +712,141 @@ export function createLifecycle(
     reloadApp();
   };
 
+  // Close the owner a re-key moved away from, on every configured relay that
+  // already holds the new owner's copy. The old credential sits in secure
+  // storage under `retiringKey` until then, so a crash, an unreachable relay
+  // or a relay still uploading only delays the close; this runs again at boot
+  // and whenever the app calls it.
+  const closePreviousAppOwner = async (): Promise<OwnerCloseResult[]> => {
+    const current = state.identity;
+    const retiring = await tryDeriveIdentity(
+      await deps.secureStorage.getItem(retiringKey),
+    );
+    if (!current || !retiring) return [];
+    // A re-key that stopped before its new credential was persisted leaves the
+    // retiring credential naming the owner this device still uses (as does
+    // restoring the old phrase later). Closing that would retire live data.
+    if (retiring.ownerId === current.ownerId) {
+      await deps.secureStorage.removeItem(retiringKey);
+      return [];
+    }
+    // Land the re-seed first; the per-relay check below is what gates the close.
+    await relay.syncNow().catch(() => undefined);
+    if (state.identity !== current) return [];
+    const results: OwnerCloseResult[] = [];
+    for (const url of relay.relayBaseUrls()) {
+      if (!store.relayCaughtUp(url)) {
+        results.push({ url, outcome: "pending" });
+        continue;
+      }
+      try {
+        const res = await fetchImpl(`${url}/v1/owner/close`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${retiring.relayAuth}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ ownerId: retiring.ownerId }),
+        });
+        // 410: already closed — by an earlier attempt, or by whoever else holds
+        // the leaked token. Either way the old data is gone from this relay.
+        if (res.ok || res.status === 410) results.push({ url, outcome: "closed" });
+        else if (res.status === 404) results.push({ url, outcome: "notFound" });
+        else {
+          results.push({ url, outcome: "failed", message: `close failed: ${res.status}` });
+        }
+      } catch (caught) {
+        results.push({
+          url,
+          outcome: "failed",
+          message: caught instanceof Error ? caught.message : String(caught),
+        });
+      }
+    }
+    // With no relay configured nothing could be closed yet; keep the
+    // credential for when one is.
+    if (
+      results.length > 0 &&
+      results.every((r) => r.outcome === "closed" || r.outcome === "notFound")
+    ) {
+      await deps.secureStorage.removeItem(retiringKey);
+    }
+    return results;
+  };
+
+  // Move the current data to a new owner. Secure storage and SQLite cannot
+  // share a transaction, so the order below is what makes every crash point
+  // recover (docs/local-first/sync.md, "Re-keying"):
+  //   1. retiring credential stored  -> boot as the old owner; it names the
+  //      current owner, so closePreviousAppOwner drops it.
+  //   2. delivery state reset        -> boot as the old owner with every relay
+  //      re-seeded under it (deduped by the relays). Re-key simply did not happen.
+  //   3. new credential stored       -> boot as the new owner on an already
+  //      reset database: the backfill re-seeds the new owner, and the pending
+  //      close runs once each relay has caught up.
+  const rekeyAppOwner = async (
+    options: { recoveryKey?: string; closeOldOwner?: boolean } | undefined,
+  ): Promise<RekeyResult> => {
+    const previous = state.identity;
+    if (!previous) {
+      throw new Error("The recovery key isn't ready yet. Try again in a moment.");
+    }
+    if (config.externalAppOwner) {
+      // The next boot would read the app's credential, not the one stored here.
+      throw new Error(
+        "This app supplies its own owner (externalAppOwner); re-key it there. Nothing was changed.",
+      );
+    }
+    const next =
+      options?.recoveryKey !== undefined
+        ? await requireIdentity(options.recoveryKey, "Invalid recovery key or phrase.")
+        : await deriveIdentity(createMnemonic());
+    if (next.ownerId === previous.ownerId) {
+      throw new Error(
+        "That is the current recovery key or phrase. Nothing was changed.",
+      );
+    }
+    const closeOldOwner = options?.closeOldOwner !== false;
+    if (closeOldOwner) {
+      // One slot: overwriting it would leave the earlier leaked owner open.
+      const pending = await tryDeriveIdentity(
+        await deps.secureStorage.getItem(retiringKey),
+      );
+      if (pending && pending.ownerId !== previous.ownerId) {
+        throw new Error(
+          "An earlier re-key is still closing the previous owner. Run closePreviousAppOwner() first. Nothing was changed.",
+        );
+      }
+      await deps.secureStorage.setItem(retiringKey, previous.recoveryKey);
+    }
+    // No pass may seal, push or record delivery while the database and the
+    // stored credential disagree: an identity-less engine skips all three, and
+    // an in-flight request drops its result once the identity has moved.
+    state.identity = null;
+    try {
+      store.resetOwnerSyncState();
+      await deps.secureStorage.setItem(mnemonicKey, next.recoveryKey);
+    } catch (caught) {
+      state.identity = previous;
+      if (closeOldOwner) {
+        await Promise.resolve(deps.secureStorage.removeItem(retiringKey)).catch(
+          () => undefined,
+        );
+      }
+      throw caught;
+    }
+    // Again, now in the same turn as the swap: drops whatever a pass that was
+    // already running wrote under the old owner while the credential was saved.
+    store.resetOwnerSyncState();
+    state.identity = next;
+    state.appOwnerValue = appOwnerFromIdentity(next);
+    state.appOwnerPromise = Promise.resolve(state.appOwnerValue);
+    let closed: OwnerCloseResult[] = [];
+    if (closeOldOwner) closed = await closePreviousAppOwner();
+    else void relay.sync().catch(() => undefined);
+    return { owner: state.appOwnerValue, previousOwnerId: previous.ownerId, closed };
+  };
+
   const kdf = deps.deriveKeyFromPassphrase;
 
   // Build an encrypted, portable snapshot of the whole database (every table +
@@ -791,6 +936,10 @@ export function createLifecycle(
       // SQLite rolls a failed import back, but secure storage is outside that
       // transaction. Compensate it so a late constraint/I/O failure cannot
       // leave the next launch pointing at a different owner than this database.
+      // A crash before this runs still can; credential-first is the safer side
+      // of that window. The reverse order would boot the previous owner over
+      // the imported rows, and with no push:/backfill: metadata its relay
+      // backfill would upload them under the wrong owner.
       try {
         if (previousRecoveryKey === null) {
           await deps.secureStorage.removeItem(mnemonicKey);
@@ -886,6 +1035,8 @@ export function createLifecycle(
     close,
     restoreAppOwner,
     resetAppOwner,
+    rekeyAppOwner,
+    closePreviousAppOwner,
     exportDatabase,
     importDatabase,
   };

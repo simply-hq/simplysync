@@ -313,10 +313,16 @@ export function createStore(
   const pullCursorKey = (base: string) => `cursor:${base}`;
   const pushCursorKey = (base: string) => `push:${base}`;
   const backfillMarkerKey = (base: string) => `backfill:${base}`;
+  // The relay's database identity, echoed in every pull page. A different
+  // value under the same URL means the relay was rebuilt (lost volume, fresh
+  // deploy) and its event log — including events this device already pushed —
+  // is gone. Reset with the cursor: it describes the same log.
+  const epochKey = (base: string) => `epoch:${base}`;
   const relayStateKeys = (base: string) => [
     pullCursorKey(base),
     pushCursorKey(base),
     backfillMarkerKey(base),
+    epochKey(base),
   ];
 
   // What a snapshot may carry between devices. The pull cursor and clock mark
@@ -333,6 +339,9 @@ export function createStore(
   const setPullCursor = (base: string, cursor: string): void =>
     setMeta(pullCursorKey(base), cursor);
   const pushCursor = (base: string): string | null => getMeta(pushCursorKey(base));
+  const relayEpoch = (base: string): string | null => getMeta(epochKey(base));
+  const setRelayEpoch = (base: string, epoch: string): void =>
+    setMeta(epochKey(base), epoch);
 
   // The HLC high-water mark, so the clock stays monotonic across restarts.
   const clockHighWaterMark = (): { time: number; counter: number } => ({
@@ -736,6 +745,49 @@ export function createStore(
     });
   };
 
+  // Re-key: keep every app row and tombstone, forget everything that belongs to
+  // the old owner's relay accounts. The outbox goes whole — its envelopes are
+  // sealed under the old owner's key and name its ownerId, so no relay would
+  // take them for the new one — and so do every relay's cursors, push marks
+  // and backfill markers, configured or merely remembered. The next pass then
+  // re-seeds each relay through the ordinary backfill, which rebuilds one
+  // upsert per current row, unsent edits included. Opaque deferred events
+  // (newer-schema tables, columns this build drops) are rows this device cannot
+  // rebuild, so they are queued as-is, ahead of the backfill: for a row whose
+  // stored version dropped columns, the full payload claims the event id first.
+  //
+  // Safe under either owner, which is what lets the caller run it before the
+  // new credential is durable: under the old owner it is a wiped-relay
+  // re-seed that the relays dedupe.
+  const resetOwnerSyncState = (): void => {
+    const { driver } = state;
+    if (!driver) return;
+    const prefixes = relayStateKeys("").map((key) => `${key}*`);
+    driver.transaction(() => {
+      driver.exec(`delete from "${SYNC_OUTBOX_TABLE}"`);
+      driver.exec(`delete from "${SYNC_OUTBOX_RELAY_TABLE}"`);
+      driver.exec(`delete from "${SYNC_SEEN_TABLE}"`);
+      // Stream ids derive from the old owner's streamKey; the new owner's
+      // relays never held those streams.
+      driver.exec(`delete from "${SYNC_PURGE_TABLE}"`);
+      driver.exec(
+        `delete from "${SYNC_META_TABLE}" where ${prefixes.map(() => "key glob ?").join(" or ")}`,
+        prefixes,
+      );
+      driver.exec(
+        `insert or ignore into "${SYNC_OUTBOX_TABLE}" (event_id, payload_json, envelope_json, pushed_at) ` +
+          `select event_id, payload_json, '', null from "${SYNC_DEFERRED_TABLE}" where retry_after_ms is null`,
+      );
+    });
+  };
+
+  // Whether `base` already holds everything this device would send it: its
+  // backfill ran and no event, sealed or still pending, awaits it.
+  const relayCaughtUp = (base: string): boolean =>
+    getMeta(backfillMarkerKey(base)) !== null &&
+    listUnsealedOutbox().length === 0 &&
+    claimPushBatch(base).length === 0;
+
   // Bound the outbox (a send queue, not an archive): drop an event only after
   // every currently configured relay has an exact acknowledgement for it.
   // Push cursors remain useful high-water marks and new-relay markers, but are
@@ -882,6 +934,29 @@ export function createStore(
     );
   };
 
+  // Queue an event this device PULLED from one relay for delivery to the
+  // others, so every configured relay converges on the same log even though
+  // relays never talk to each other. The envelope is already sealed by its
+  // author, so it is stored as-is with no plaintext, `pushed_at` set (it has
+  // reached a relay — it is not pending local work), and an acknowledgement
+  // for the relay it came from so `claimPushBatch` sends it only to the rest.
+  // `insert or ignore`: an event already queued (this device's own, or
+  // forwarded from another relay earlier) only gains the acknowledgement.
+  const insertForwardedEvent = (
+    eventId: string,
+    envelopeJson: string,
+    sourceRelay: string,
+    pulledAt: string,
+  ): void => {
+    const { driver } = state;
+    if (!driver) return;
+    driver.exec(
+      `insert or ignore into "${SYNC_OUTBOX_TABLE}" (event_id, payload_json, envelope_json, pushed_at) values (?, null, ?, ?)`,
+      [eventId, envelopeJson, pulledAt],
+    );
+    markOutboxDelivered(eventId, sourceRelay);
+  };
+
   const writeRow = (table: string, row: Record<string, unknown>): void => {
     const { driver } = state;
     if (!driver) return;
@@ -956,8 +1031,15 @@ export function createStore(
   const projectRow = (
     table: string,
     values: Record<string, unknown>,
-  ): { row: Record<string, unknown>; error: string | null } => {
+  ): {
+    row: Record<string, unknown>;
+    error: string | null;
+    /** Keys this schema has no column for — a newer app version's data. */
+    dropped: readonly string[];
+  } => {
     const row: Record<string, unknown> = {};
+    const known = new Set<string>([...Object.keys(schema[table]), ...SYSTEM_COLUMNS]);
+    const dropped = Object.keys(values).filter((name) => !known.has(name));
     for (const [name, type] of Object.entries(schema[table])) {
       if (!(name in values)) continue;
       const value = values[name];
@@ -974,6 +1056,7 @@ export function createStore(
         return {
           row,
           error: `${table}.${name}: ${result.error.message}`,
+          dropped,
         };
       }
       row[name] = result.value;
@@ -982,30 +1065,36 @@ export function createStore(
       if (!(name in values)) continue;
       const value = values[name];
       const message = validateSystemColumn(name, value);
-      if (message) return { row, error: `${table}.${name}: ${message}` };
+      if (message) return { row, error: `${table}.${name}: ${message}`, dropped };
       row[name] = value;
     }
-    return { row, error: null };
+    return { row, error: null, dropped };
   };
 
   // Apply one replicated payload under last-writer-wins: keep the local row
-  // when its HLC is newer-or-equal, otherwise project the payload onto the
-  // local schema (unknown columns from a newer app version are dropped, not
-  // fatal — see projectRow) and write it. Shared by the relay pull path and
-  // the cross-tab apply path so both merge identically. Returns true when the
-  // row was written, false when the local copy wins.
+  // when its HLC is newer, otherwise project the payload onto the local
+  // schema (unknown columns from a newer app version are dropped, not fatal —
+  // see projectRow) and write it. Shared by the relay pull path and the
+  // cross-tab apply path so both merge identically.
+  //
+  // `dropped` names the columns this build could not store. The caller
+  // retains such a payload so the boot sweep after an upgrade can replay it:
+  // by then the row is already here at the SAME version, so a replay fills
+  // only the columns that are still NULL locally and touches nothing else. A
+  // strictly newer local version reports nothing dropped — under row-level
+  // last-writer-wins it superseded every column the payload carried.
   const applyLwwRow = (
     payload: SyncPayload<Record<string, unknown>, number>,
-  ): boolean => {
+  ): { wrote: boolean; dropped: readonly string[] } => {
     const { driver } = state;
-    if (!driver) return false;
+    if (!driver) return { wrote: false, dropped: [] };
     const existing = driver.select<{ updatedAt: string }>(
       `select updatedAt from "${payload.table}" where id = ?`,
       [payload.rowId],
     )[0];
-    if (existing && compareHlc(existing.updatedAt, payload.hlc) >= 0)
-      return false;
-    const { row: projected, error } = projectRow(payload.table, {
+    const order = existing ? compareHlc(existing.updatedAt, payload.hlc) : -1;
+    if (order > 0) return { wrote: false, dropped: [] };
+    const { row: projected, error, dropped } = projectRow(payload.table, {
       ...payload.value,
       id: payload.rowId,
       // `hlc` is the canonical version on the wire. Native ports do not need
@@ -1014,8 +1103,28 @@ export function createStore(
       updatedAt: payload.hlc,
     });
     if (error) throw new Error(error);
+    if (order === 0) {
+      // An HLC embeds its writing device, so a tie is this same event again
+      // (resend, re-seed, or the retained replay above). Never overwrite a
+      // value; only fill what is NULL.
+      const local =
+        driver.select<Record<string, unknown>>(
+          `select * from "${payload.table}" where id = ?`,
+          [payload.rowId],
+        )[0] ?? {};
+      const fill = Object.entries(projected).filter(
+        ([name, value]) =>
+          name !== "id" && value !== null && value !== undefined && local[name] === null,
+      );
+      if (fill.length === 0) return { wrote: false, dropped };
+      driver.exec(
+        `update "${payload.table}" set ${fill.map(([name]) => `"${name}" = ?`).join(", ")} where id = ?`,
+        [...fill.map(([, value]) => value), payload.rowId],
+      );
+      return { wrote: true, dropped };
+    }
     writeRow(payload.table, projected);
-    return true;
+    return { wrote: true, dropped };
   };
 
   // A driver-agnostic full snapshot: every row of every schema table (including
@@ -1139,6 +1248,8 @@ export function createStore(
     pullCursor,
     setPullCursor,
     pushCursor,
+    relayEpoch,
+    setRelayEpoch,
     clockHighWaterMark,
     setClockHighWaterMark,
     hasSeenEvent,
@@ -1161,9 +1272,12 @@ export function createStore(
     claimPushBatch,
     markBatchDelivered,
     resetRelaySyncState,
+    resetOwnerSyncState,
+    relayCaughtUp,
     pruneOutbox,
     backfillOutboxForNewRelay,
     insertPendingOutboxEvent,
+    insertForwardedEvent,
     writeRow,
     coerceValues,
     applyLwwRow,

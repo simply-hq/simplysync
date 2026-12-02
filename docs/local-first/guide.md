@@ -131,7 +131,7 @@ const engine = createSync({
 })(schema, {
   name: "my-app",
   transports: [], // local-only until you add a relay
-  syncIntervalMs: 5000, // poll cadence; default 5000
+  syncIntervalMs: 5000, // poll cadence in ms; default 60000
   schemaVersion: 1,     // optional; defaults to 1
 });
 
@@ -215,6 +215,12 @@ engine.update("entry", { id, amountCents: -500 });
 engine.upsert("entry", { id, description: "Latte", amountCents: -500 });
 ```
 
+**Deterministic ids.** Pass your own `id` when the row should exist exactly once
+across devices: `await createIdFromString(\`shipment:${orderId}\`)` gives every
+device the same id for the same input, so concurrent follow-up work converges
+on one row instead of two (`uuidToId` / `idToUuid` do the same for external
+UUID keys).
+
 **Deletes are soft.** In a distributed log you can't truly delete one change —
 you mark the row deleted and let the tombstone sync. Use `delete`; never hard-delete
 a row yourself, or peers resurrect it on the next pull.
@@ -247,6 +253,23 @@ never used a relay. Once relay history exists they return `{ purged: 0 }`, even
 after transports are detached: without a durable cross-device deletion
 watermark, hard-deleting the tombstone could let a long-offline device
 resurrect the row.
+
+This is a design decision, not a missing feature: a row may only disappear
+because an authenticated event with a higher HLC says so. Any rule of the form
+"the event is absent, so drop the row" would let a relay that withholds events,
+a long-offline device, a re-seed after a relay wipe, or a restored backup
+resurrect or destroy data. The cost is bounded but permanent:
+
+- A tombstone carries the row's full last content (a delete merges the
+  existing row and sets `isDeleted = 1`), so deleted content stays in the local
+  database and, encrypted, on the relay.
+- On the relay a tombstone is one compacted envelope, roughly 0.6–1 KB for a
+  typical row (an estimate; wide rows cost more). That is on the order of 1 MB
+  per 1,000 deleted rows, against a default per-owner quota of 1 GiB on both
+  reference relays (`MAX_OWNER_BYTES`). Locally the tombstone keeps the row's
+  size.
+- Unreclaimed [blob](./sync.md#binary-blobs-images) chunks grow faster than
+  tombstones; nothing deletes them automatically.
 
 ### Querying data
 
@@ -342,6 +365,8 @@ function Ledger() {
 ```
 
 - **`useQuery(query)`** — subscribes to the query and returns the current rows.
+- **`useQueries([q1, q2])`** — several queries at once, rows returned in order;
+  the result array keeps its identity until one query's rows change.
   Re-renders when matching rows change, from a local write *or* an incoming sync.
 - **`useSyncState()`** — the current `SyncState` (see [Syncing with a relay](#syncing-with-a-relay)).
 - **`useSyncError()`** — the last `SyncError | null`, for surfacing failures.
@@ -357,7 +382,7 @@ A user's whole account derives from one secret. The engine manages it through
 ```ts
 const owner = await engine.appOwner; // AppOwner | null
 owner.id;       // public owner id used for relay routing
-owner.recoveryKey; // the secret to back up — a BIP39 phrase, or a legacy sf1_ key
+owner.recoveryKey; // the secret to back up — a BIP39 phrase, or an sf1_ key
 owner.mnemonic; // the phrase when phrase-backed; undefined for an sf1_ owner
 owner.writeKey; // bearer token presented to the relay (a capability)
 
@@ -384,8 +409,8 @@ await engine.restoreAppOwner(recoveryKey);
 // has data — so a wrong key/phrase or unreachable relay can't destroy what's here.
 //
 // UX, modelled on the Simply Finance iOS app's Restore screen:
-// - Keep Restore disabled until the input looks complete (12 or 24 words, or an
-//   sf1_ key), and trim it before passing it in.
+// - Keep Restore disabled until the input looks complete (12, 15, 18, 21, or 24
+//   words, or an sf1_ key), and trim it before passing it in.
 // - When the device is offline, say so up front and offer a backup file instead,
 //   rather than letting the user wait for a network timeout.
 // - Switch the button to "Restoring…" with a spinner and disable it before you
@@ -427,6 +452,44 @@ try {
 Both `restoreAppOwner` and `resetAppOwner` call your `reloadApp` afterward so the
 UI re-evaluates against the new owner.
 
+### Re-key after a leaked phrase
+
+`rekeyAppOwner` moves this device's data to a **new** owner and keeps every
+row: the opposite of reset. Every configured relay is re-seeded with the
+current rows under the new owner, then the old owner is closed on each relay
+that holds the new copy, so the leaked phrase stops working there.
+
+```ts
+// UX: run it from a synced device, behind a confirm that says what it does:
+// "Creates a new recovery phrase and deletes the synced copy under the old one.
+// Your other devices will need the new phrase."
+const { owner, closed } = await engine.rekeyAppOwner(); // or { recoveryKey }
+showRecoveryPhrase(owner.recoveryKey); // the only credential from now on
+
+if (closed.some((r) => r.outcome === "pending" || r.outcome === "failed")) {
+  // A relay was unreachable or still uploading. Its old copy is kept and the
+  // old credential is remembered; retry later (boot also retries on its own).
+  const again = await engine.closePreviousAppOwner();
+}
+```
+
+- `closed` has one `{ url, outcome, message? }` per configured relay:
+  `closed`, `notFound` (the relay never held the old owner), `pending` (not
+  attempted: no new copy there yet), or `failed`.
+- `{ closeOldOwner: false }` re-keys without closing anything; the old
+  credential is then forgotten.
+- No reload: `appOwner` resolves to the new owner immediately.
+- Other devices get a terminal `410` sync error once the old owner is closed.
+  Restore the new phrase on them with `restoreAppOwner` — after letting them
+  sync before the re-key, because restore replaces local data.
+- Refuses, changing nothing, under `externalAppOwner`, for the current
+  credential, or while an earlier re-key's close is still pending.
+
+Re-keying cannot recall data someone already pulled with the old phrase, and
+blob chunks are not migrated. See
+[…my recovery phrase leaks?](./sync.md#my-recovery-phrase-leaks) for the
+crash-safety guarantees and limits.
+
 ### Back up to a file
 
 `exportDatabase()` builds the file a user carries to a new main device without
@@ -444,8 +507,17 @@ By default the file is encrypted with a key derived from the owner's recovery
 key, so restoring needs nothing new. `{ passphrase }` protects it with a separate
 secret instead — one that survives losing the recovery key. `importDatabase`
 adopts the backup's identity and **replaces** all local data; the file itself
-proves ownership, so no relay is consulted. Outbox state and blob bytes are not
-included, so pause writes and sync for a self-consistent export.
+proves ownership, so no relay is consulted. An import that fails leaves the local
+data and the stored recovery credential as they were. The credential lives in
+secure storage, outside the SQLite transaction, so a crash in the middle of the
+replacement can still leave the next launch on the backup's owner over the
+previous data; running the import again completes it.
+
+The export reads every table and the sync cursors in one SQLite read
+transaction, so it describes a single committed version even while sync runs;
+changes made after it are not in the file. Outbox state and blob bytes are not
+included: the importing device re-seeds its relays from the rows it holds, and
+restored blob manifests still need their original encrypted chunk store.
 
 ## Syncing with a relay
 

@@ -58,9 +58,34 @@ export function createRelaySync(
   // cursor only advances, so pruned (oldest) eventIds won't be re-pulled, and
   // applyRemoteRow is idempotent (LWW) even if one were.
   const SEEN_CAP = 50_000;
+  // Pages one pass pulls from one relay before yielding. The cursor is opaque,
+  // so the engine cannot prove a relay is moving forward; this bound is what
+  // makes a pass terminate against one that never stops handing out new
+  // cursors. An honest backlog larger than this (1,000 pages is ~1M events at
+  // the reference relay's default page size) resumes from the stored cursor
+  // on the next pass.
+  const MAX_PULL_PAGES_PER_PASS = 1_000;
   const DEFERRED_REPLAY_LIMIT = 256;
+  // Long-poll. A relay that can hold a pull open says so on every pull
+  // response (`x-simplysync-max-wait`, seconds). The periodic pass then asks
+  // the FIRST relay to wait, up to this long, for new events, and the next
+  // pass is scheduled right away instead of after `syncIntervalMs` — so
+  // another device's change lands within a round trip. Only the first relay
+  // waits: the pass contacts relays in order, and waiting on each would
+  // serialise the latency. Relays that advertise nothing are polled as before.
+  const LONG_POLL_WAIT_S = 20;
+  const LONG_POLL_RETICK_MS = 250;
+  const longPollEnabled = config.longPoll !== false;
+  const relayMaxWait = new Map<string, number>();
+  // The in-flight waited pull, so a local write or an explicit sync() can cut
+  // it short: the pass then moves on and the queued follow-up pushes.
+  let longPollAbort: AbortController | null = null;
+  let longPollInterrupted = false;
+  // Set by the poll tick, consumed by the next pass to run: a pass triggered
+  // by a write or a focus event never waits, it has work of its own.
+  let timerPassPending = false;
   // Single-owner mutable state (never touched outside this module).
-  let syncTimer: number | null = null;
+  let syncTimer: ReturnType<typeof setTimeout> | null = null;
   // Set by close(): no further passes or poll ticks. One-way.
   let closed = false;
   let pollIntervalMs = DEFAULT_POLL_MS;
@@ -96,6 +121,9 @@ export function createRelaySync(
     reseedingRelays.add(base);
     store.resetRelaySyncState(base);
     store.backfillOutboxForNewRelay(base);
+    // The re-seed pushes on the NEXT pass (push runs before pull); ask the
+    // drain for one rather than leaving the relay empty until the next poll.
+    syncQueued = true;
     store.appendSyncLog({
       relay: base,
       phase: "pull",
@@ -196,6 +224,10 @@ export function createRelaySync(
           { eventId: row.eventId, deviceId: state.deviceId },
           payload,
         );
+        // The owner changed during the await (re-key keeps rows, so the new
+        // owner's backfill reuses these event ids). An envelope sealed for the
+        // old owner must never fill one of its rows.
+        if (state.identity !== identity) return;
         store.sealOutboxEvent(row.eventId, JSON.stringify(envelope));
       } catch (caught) {
         state.setError({
@@ -385,7 +417,17 @@ export function createRelaySync(
     applyFailures: number;
   }
 
-  const pullAndApply = async (baseUrl: string): Promise<PullResult> => {
+  const interruptLongPoll = (): void => {
+    if (!longPollAbort) return;
+    longPollInterrupted = true;
+    longPollAbort.abort();
+  };
+
+  const pullAndApply = async (
+    baseUrl: string,
+    waitSeconds = 0,
+    visitedCursors: ReadonlySet<string> = new Set(),
+  ): Promise<PullResult> => {
     const result: PullResult = {
       changed: new Set<string>(),
       pulled: 0,
@@ -399,9 +441,45 @@ export function createRelaySync(
     const url = new URL(`${baseUrl}/v1/events`);
     url.searchParams.set("ownerId", identity.ownerId);
     url.searchParams.set("after", after);
-    const response = await fetchImpl(url.toString(), {
+    const init: RequestInit = {
       headers: { Authorization: `Bearer ${identity.relayAuth}` },
-    });
+    };
+    let waitTimer: ReturnType<typeof setTimeout> | undefined;
+    if (waitSeconds > 0 && typeof AbortController !== "undefined") {
+      url.searchParams.set("wait", String(waitSeconds));
+      // Own deadline: the engine's request deadline is skipped for a request
+      // that brings its own signal, and this one legitimately outlives it.
+      const controller = new AbortController();
+      longPollAbort = controller;
+      longPollInterrupted = false;
+      waitTimer = setTimeout(() => {
+        controller.abort(
+          Object.assign(
+            new Error(`Relay long-poll timed out after ${waitSeconds + 15} s.`),
+            { kind: "timeout" },
+          ),
+        );
+      }, (waitSeconds + 15) * 1000);
+      (waitTimer as { unref?: () => void }).unref?.();
+      init.signal = controller.signal;
+    }
+    let response: Response;
+    try {
+      response = await fetchImpl(url.toString(), init);
+    } catch (caught) {
+      // A wait cut short on purpose is an empty page, not a failure.
+      if (waitSeconds > 0 && longPollInterrupted) return result;
+      throw caught;
+    } finally {
+      if (waitTimer !== undefined) clearTimeout(waitTimer);
+      if (waitSeconds > 0) longPollAbort = null;
+    }
+    const advertised = Number(response.headers.get("x-simplysync-max-wait") ?? "");
+    if (Number.isFinite(advertised) && advertised > 0) {
+      relayMaxWait.set(baseUrl, advertised);
+    } else {
+      relayMaxWait.delete(baseUrl);
+    }
     // An owner the relay has never seen is "nothing to pull yet", not an error.
     // Both reference relays create the owner on PUSH only, so pull/status 404
     // until this account's first event lands (relay-go store.go `Unknown owner`,
@@ -422,13 +500,46 @@ export function createRelaySync(
     const body = (await response.json()) as {
       events?: unknown;
       nextCursor?: unknown;
+      epoch?: unknown;
     };
     if (!Array.isArray(body.events) || typeof body.nextCursor !== "string") {
       throw malformedResponse("pull");
     }
+    // Relays that know their own database identity echo it as `epoch`. A
+    // change under the same URL is a rebuilt relay: its log is gone, including
+    // events this device already pushed and recorded as delivered, which the
+    // seq-anchored cursor alone cannot reveal (the new counter starts above
+    // ours, so pulls simply continue). Treat it exactly like a pull 404 after
+    // an advanced cursor: forget the relay and re-seed it. Older relays send
+    // no epoch and keep the 404/headSeq detection only.
+    const epoch =
+      typeof body.epoch === "string" && body.epoch !== "" ? body.epoch : null;
+    const knownEpoch = store.relayEpoch(baseUrl);
+    if (epoch !== null && knownEpoch !== null && knownEpoch !== epoch) {
+      handleWipedRelay(baseUrl);
+      store.setRelayEpoch(baseUrl, epoch);
+      return result;
+    }
     const events = body.events as SyncEnvelope[];
     const nextCursor = body.nextCursor;
+    // A relay that hands back a cursor this pass already moved past has
+    // regressed or is cycling; following it would replay pages forever. Refuse
+    // the page before applying or recording anything, so the stored cursor
+    // stays at the last forward step and the next pass resumes from there.
+    if (nextCursor !== after && visitedCursors.has(nextCursor)) {
+      const err = new Error(
+        "pull cursor returned to one already visited in this sync",
+      ) as Error & { kind?: SyncFailureKind };
+      err.kind = "serverError";
+      throw err;
+    }
     result.pulled = events.length;
+    // Forward what this relay delivers to the other configured relays, so a
+    // fleet of relays converges without relaying between themselves. Events
+    // this device (or a sibling tab sharing its id) authored are already in
+    // the outbox for every relay, so only other devices' events are queued.
+    const forwardToPeers = relayBaseUrls().length > 1;
+    const ownDevice = state.deviceId.split(".")[0];
 
     // Async phase: decrypt every not-yet-seen envelope into memory. No writes
     // happen here. decryptEnvelope is async and driver.transaction below runs
@@ -438,6 +549,7 @@ export function createRelaySync(
       eventId: string;
       payloadJson: string;
       rawPayload: unknown;
+      envelopeJson: string | null;
     }> = [];
     for (const envelope of events) {
       if (store.hasSeenEvent(envelope.eventId)) continue;
@@ -461,6 +573,12 @@ export function createRelaySync(
         eventId: envelope.eventId,
         payloadJson: JSON.stringify(rawPayload),
         rawPayload,
+        envelopeJson:
+          forwardToPeers
+          && typeof envelope.deviceId === "string"
+          && envelope.deviceId.split(".")[0] !== ownDevice
+            ? JSON.stringify(envelope)
+            : null,
       });
     }
 
@@ -478,12 +596,18 @@ export function createRelaySync(
     // nothing async runs inside the transaction callback.
     if (decrypted.length > 0) {
       driver.transaction(() => {
-        for (const { eventId, payloadJson, rawPayload } of decrypted) {
+        const pulledAt = new Date().toISOString();
+        for (const { eventId, payloadJson, rawPayload, envelopeJson } of decrypted) {
           // Re-check "seen" here (not just in the async phase above): a
           // duplicate eventId within the same page — which a relay shouldn't
           // send, but we stay defensive — would otherwise be applied twice.
           if (store.hasSeenEvent(eventId)) continue;
           const outcome = admission.admit(eventId, rawPayload, payloadJson);
+          // Authenticated and orderable (deferred counts: it is the owner's
+          // data, just not applicable here yet) — worth carrying to peers.
+          if (envelopeJson !== null && outcome.kind !== "rejected") {
+            store.insertForwardedEvent(eventId, envelopeJson, baseUrl, pulledAt);
+          }
           if (outcome.kind === "applied" || outcome.kind === "unchanged") {
             result.changed.add(outcome.table);
             if (outcome.kind === "applied") result.applied += 1;
@@ -512,6 +636,7 @@ export function createRelaySync(
     if (nextCursor !== after) {
       store.setPullCursor(baseUrl, nextCursor);
     }
+    if (epoch !== null && knownEpoch !== epoch) store.setRelayEpoch(baseUrl, epoch);
     return result;
   };
 
@@ -519,14 +644,25 @@ export function createRelaySync(
 
   const runSyncPass = async (): Promise<void> => {
     if (!state.identity || state.syncing) return;
+    const longPoll = timerPassPending;
+    timerPassPending = false;
     state.syncing = true;
     const bases = relayBaseUrls();
+    const waitFor = (base: string): number =>
+      longPoll && base === bases[0]
+        ? Math.min(LONG_POLL_WAIT_S, relayMaxWait.get(base) ?? 0)
+        : 0;
     // Flip the public sync state synchronously at the true start of the sync —
     // NOT after the awaited seal below — so observers (UI spinners, and tests'
     // settle() helpers) reliably see the in-flight sync instead of missing it
     // during the seal's first async tick. A seal-only sync (no relay attached)
     // deliberately doesn't surface a "syncing" state, matching prior behavior.
-    if (bases.length > 0) state.setSyncState({ type: "SyncStateIsSyncing" });
+    // Nor does a long-poll pass: it spends most of its time waiting for
+    // nothing, and a spinner for that would never go out. It still reports
+    // progress the moment something arrives.
+    if (bases.length > 0 && !longPoll) {
+      state.setSyncState({ type: "SyncStateIsSyncing" });
+    }
     try {
       // Seal any durable, plaintext-pending outbox rows (see store.ts
       // insertPendingOutboxEvent) before anything else — regardless of
@@ -595,10 +731,17 @@ export function createRelaySync(
             applyFailures: 0,
           };
           let firstPage = true;
-          while (true) {
+          const visitedCursors = new Set<string>([store.pullCursor(base) ?? ""]);
+          for (let pages = 0; pages < MAX_PULL_PAGES_PER_PASS; pages++) {
             const cursorBefore = store.pullCursor(base) ?? "";
-            const page = await pullAndApply(base);
-            const advanced = (store.pullCursor(base) ?? "") !== cursorBefore;
+            const page = await pullAndApply(
+              base,
+              firstPage ? waitFor(base) : 0,
+              visitedCursors,
+            );
+            const cursorAfter = store.pullCursor(base) ?? "";
+            visitedCursors.add(cursorAfter);
+            const advanced = cursorAfter !== cursorBefore;
             // Forward-progress guard: a non-empty page that didn't advance the
             // cursor is the relay re-serving events we already have. The FIRST
             // page of a sync still counts (a resend is real pull traffic and
@@ -647,6 +790,8 @@ export function createRelaySync(
         } catch (caught) {
           const failure = classifyError(caught);
           if (!firstFailure) firstFailure = failure;
+          // Never re-tick quickly against a relay that just failed.
+          relayMaxWait.delete(base);
           relayHealth.set(base, {
             // Keep the last good sync time so "failing since when" is visible.
             lastSyncedAt: relayHealth.get(base)?.lastSyncedAt,
@@ -775,6 +920,9 @@ export function createRelaySync(
     // follow-up pass instead of creating one relay round-trip per caller.
     if (activeSync) {
       syncQueued = true;
+      // Don't make this caller wait out a long-poll that has nothing to do
+      // with its writes: cut it short, the queued pass runs next.
+      interruptLongPoll();
       return activeSync;
     }
 
@@ -873,19 +1021,36 @@ export function createRelaySync(
   const getRelayStatuses = (): Promise<RelayStatus[]> =>
     Promise.all(relayBaseUrls().map(fetchRelayStatus));
 
-  // The relay is HTTP (no server push), so poll periodically to pull remote
-  // changes while transports are configured. Also synced opportunistically after
-  // local writes and on web focus/online.
-  const startPolling = () => {
+  // Whether the next tick should follow straight on from this one: the first
+  // relay held the last pull open, and we are not backing off a failure.
+  const longPollActive = (): boolean =>
+    longPollEnabled &&
+    pollIntervalMs === DEFAULT_POLL_MS &&
+    (relayMaxWait.get(relayBaseUrls()[0] ?? "") ?? 0) > 0;
+
+  // The relay is HTTP, so poll periodically to pull remote changes while
+  // transports are configured (also synced opportunistically after local
+  // writes and on web focus/online). A relay that supports long-poll turns
+  // the periodic pull into a held-open one and the next tick follows at once.
+  const scheduleTick = (delayMs: number): void => {
     if (!autoSyncEnabled || closed) return;
     if (syncTimer !== null || state.transports.length === 0) return;
-    syncTimer = setInterval(() => {
-      void sync().catch(() => undefined);
-    }, pollIntervalMs) as unknown as number;
+    syncTimer = setTimeout(() => {
+      syncTimer = null;
+      timerPassPending = longPollEnabled;
+      void sync()
+        .catch(() => undefined)
+        .finally(() => {
+          // stopPolling()/startPolling() may have rescheduled meanwhile.
+          if (syncTimer !== null || closed) return;
+          scheduleTick(longPollActive() ? LONG_POLL_RETICK_MS : pollIntervalMs);
+        });
+    }, delayMs);
   };
+  const startPolling = () => scheduleTick(pollIntervalMs);
   const stopPolling = () => {
     if (syncTimer !== null) {
-      clearInterval(syncTimer as unknown as ReturnType<typeof setInterval>);
+      clearTimeout(syncTimer);
       syncTimer = null;
     }
   };
@@ -924,6 +1089,7 @@ export function createRelaySync(
     close: () => {
       closed = true;
       stopPolling();
+      interruptLongPoll();
     },
     relayBaseUrls,
     getRelayStatuses,

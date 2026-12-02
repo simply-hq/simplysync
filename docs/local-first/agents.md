@@ -199,6 +199,8 @@ Modern browsers, Node 20+, and Bun have them; React Native does not by default.
 `getQueryRows(q)` (sync snapshot), `subscribeQuery(q)`.
 
 **Identity** — `appOwner`, `restoreAppOwner(key, {force?})`, `resetAppOwner({force?})`,
+`rekeyAppOwner({recoveryKey?, closeOldOwner?})` (leaked phrase: keep rows, move
+to a new owner, close the old), `closePreviousAppOwner()`,
 `exportDatabase({passphrase?})`,
 `importDatabase(file, {recoveryKey|passphrase})`.
 
@@ -215,10 +217,13 @@ with `nullOr(...)`, `maxLength(n)(...)`, or `withDefault(...)`.
 search), `keyBetween(a, b)` / `keysBetween` / `compareOrderKeys` (fractional
 ordering for drag-and-drop), `counterColumns()` + `incrementCounter` /
 `decrementCounter` / `counterTotalQuery` (conflict-free counters),
-`encodeJson` / `decodeJsonOr` (JSON columns), `createPresenceChannel`.
+`encodeJson` / `decodeJsonOr` (JSON columns), `createPresenceChannel`,
+`createIdFromString(s)` (async; deterministic id from a stable string — derive
+a follow-up row's id from its parent's so concurrent devices write the same
+row), `uuidToId` / `idToUuid` (external UUID keys round-trip).
 
-**React** — `SyncProvider`, `useSync<S>()`, `useQuery(q)`, `useSyncState()`,
-`useSyncError()`.
+**React** — `SyncProvider`, `useSync<S>()`, `useQuery(q)`, `useQueries([q1, q2])`,
+`useSyncState()`, `useSyncError()`.
 
 ## Mistakes and their fixes
 
@@ -226,7 +231,7 @@ ordering for drag-and-drop), `counterColumns()` + `incrementCounter` /
 | --- | --- |
 | `db.selectFrom("t").selectAll()` | add `.where("isDeleted", "=", 0)` |
 | `engine.update("t", { id, isDeleted: 1 })` | `engine.delete("t", id)` |
-| a raw `DELETE FROM` | `engine.delete` / `engine.purgeRows` |
+| a raw `DELETE FROM` | `engine.delete` |
 | a loop of `insert` calls | `engine.batch([...])` — one transaction and sync |
 | `try { engine.insert(...) }` | check the returned `result.ok` |
 | `getQueryRows` during boot | `await engine.ready` first, or use `loadQuery` (it awaits) |

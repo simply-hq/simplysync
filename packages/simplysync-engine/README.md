@@ -214,7 +214,8 @@ declares support.
   control and diagnostics.
 - **Identity**: a native `sf1_` key or BIP39 recovery phrase derives the owner deterministically;
   `restoreAppOwner`, `resetAppOwner`, and encrypted `exportDatabase` /
-  `importDatabase` move data between devices.
+  `importDatabase` move data between devices; `rekeyAppOwner` moves it to a
+  new phrase after a leak.
 
 ## Reference implementations
 

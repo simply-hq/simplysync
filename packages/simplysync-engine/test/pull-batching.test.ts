@@ -405,6 +405,85 @@ describe("pull drain: forward progress within one sync", () => {
     expect(entry?.pulled).toBe(1);
     expect(entry?.applied).toBe(1);
   });
+
+  test("a relay alternating between two cursors stops with a visible error", async () => {
+    // Every page moves the cursor, so the unchanged-cursor guard above never
+    // fires: "" -> "A" -> "B" -> "A" -> ... The repeat of "A" is the signal.
+    const h = await makeHarness();
+    const envelope = await makeEnvelope(h.identity, {
+      eventId: createHlc("peer-device", 1_700_000_000_000, 0),
+      rowId: "cycled",
+      body: "hello",
+    });
+
+    let gets = 0;
+    h.serve((async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        return new Response(JSON.stringify({ accepted: 0 }), { status: 200 });
+      }
+      gets += 1;
+      if (gets > 50) throw new Error("drain loop did not terminate");
+      const after = new URL(String(input)).searchParams.get("after");
+      return new Response(
+        JSON.stringify({ events: [envelope], nextCursor: after === "A" ? "B" : "A" }),
+        { status: 200 },
+      );
+    }) as typeof fetch);
+    await h.engine.sync();
+
+    // "" -> "A", "A" -> "B", then "B" -> "A" is refused.
+    expect(gets).toBe(3);
+    expect(notesFrom(h.db).map((r) => r.id)).toEqual(["cycled"]);
+    // The refused page records nothing: the cursor stays at the last forward step.
+    expect(pullCursor(h.db)).toBe("B");
+    const state = h.engine.getSyncState();
+    expect(state.type).toBe("SyncStateIsNotSynced");
+    if (state.type === "SyncStateIsNotSynced") {
+      expect(state.kind).toBe("serverError");
+      expect(state.terminal).toBe(false);
+    }
+  });
+
+  test("a pass pulls a bounded number of pages and the next pass resumes", async () => {
+    // Opaque cursors cannot prove forward progress, so a relay that keeps
+    // inventing new ones must not hold a sync() open forever. An honest backlog
+    // past the bound still drains: the next pass continues from the cursor.
+    const h = await makeHarness();
+    const envelope = await makeEnvelope(h.identity, {
+      eventId: createHlc("peer-device", 1_700_000_000_000, 0),
+      rowId: "paged",
+      body: "hello",
+    });
+    const TOTAL_PAGES = 1_500;
+
+    let gets = 0;
+    h.serve((async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        return new Response(JSON.stringify({ accepted: 0 }), { status: 200 });
+      }
+      gets += 1;
+      if (gets > 5_000) throw new Error("drain loop did not terminate");
+      const after = Number(new URL(String(input)).searchParams.get("after") || "0");
+      const more = after < TOTAL_PAGES;
+      return new Response(
+        JSON.stringify({
+          events: more ? [envelope] : [],
+          nextCursor: String(more ? after + 1 : after),
+        }),
+        { status: 200 },
+      );
+    }) as typeof fetch);
+
+    await h.engine.sync();
+    expect(gets).toBe(1_000); // MAX_PULL_PAGES_PER_PASS in relay.ts
+    expect(pullCursor(h.db)).toBe("1000");
+    expect(h.engine.getSyncState().type).toBe("SyncStateIsSynced");
+
+    gets = 0;
+    await h.engine.sync();
+    expect(gets).toBe(501); // the remaining 500 pages plus the empty one
+    expect(pullCursor(h.db)).toBe(String(TOTAL_PAGES));
+  });
 });
 
 describe("deferred replay: rows that can never be applied as-is", () => {
