@@ -435,6 +435,44 @@ try {
 Both `restoreAppOwner` and `resetAppOwner` call your `reloadApp` afterward so the
 UI re-evaluates against the new owner.
 
+### Re-key after a leaked phrase
+
+`rekeyAppOwner` moves this device's data to a **new** owner and keeps every
+row: the opposite of reset. Every configured relay is re-seeded with the
+current rows under the new owner, then the old owner is closed on each relay
+that holds the new copy, so the leaked phrase stops working there.
+
+```ts
+// UX: run it from a synced device, behind a confirm that says what it does:
+// "Creates a new recovery phrase and deletes the synced copy under the old one.
+// Your other devices will need the new phrase."
+const { owner, closed } = await engine.rekeyAppOwner(); // or { recoveryKey }
+showRecoveryPhrase(owner.recoveryKey); // the only credential from now on
+
+if (closed.some((r) => r.outcome === "pending" || r.outcome === "failed")) {
+  // A relay was unreachable or still uploading. Its old copy is kept and the
+  // old credential is remembered; retry later (boot also retries on its own).
+  const again = await engine.closePreviousAppOwner();
+}
+```
+
+- `closed` has one `{ url, outcome, message? }` per configured relay:
+  `closed`, `notFound` (the relay never held the old owner), `pending` (not
+  attempted: no new copy there yet), or `failed`.
+- `{ closeOldOwner: false }` re-keys without closing anything; the old
+  credential is then forgotten.
+- No reload: `appOwner` resolves to the new owner immediately.
+- Other devices get a terminal `410` sync error once the old owner is closed.
+  Restore the new phrase on them with `restoreAppOwner` — after letting them
+  sync before the re-key, because restore replaces local data.
+- Refuses, changing nothing, under `externalAppOwner`, for the current
+  credential, or while an earlier re-key's close is still pending.
+
+Re-keying cannot recall data someone already pulled with the old phrase, and
+blob chunks are not migrated. See
+[…my recovery phrase leaks?](./sync.md#my-recovery-phrase-leaks) for the
+crash-safety guarantees and limits.
+
 ### Back up to a file
 
 `exportDatabase()` builds the file a user carries to a new main device without

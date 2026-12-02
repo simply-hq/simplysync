@@ -745,6 +745,49 @@ export function createStore(
     });
   };
 
+  // Re-key: keep every app row and tombstone, forget everything that belongs to
+  // the old owner's relay accounts. The outbox goes whole — its envelopes are
+  // sealed under the old owner's key and name its ownerId, so no relay would
+  // take them for the new one — and so do every relay's cursors, push marks
+  // and backfill markers, configured or merely remembered. The next pass then
+  // re-seeds each relay through the ordinary backfill, which rebuilds one
+  // upsert per current row, unsent edits included. Opaque deferred events
+  // (newer-schema tables, columns this build drops) are rows this device cannot
+  // rebuild, so they are queued as-is, ahead of the backfill: for a row whose
+  // stored version dropped columns, the full payload claims the event id first.
+  //
+  // Safe under either owner, which is what lets the caller run it before the
+  // new credential is durable: under the old owner it is a wiped-relay
+  // re-seed that the relays dedupe.
+  const resetOwnerSyncState = (): void => {
+    const { driver } = state;
+    if (!driver) return;
+    const prefixes = relayStateKeys("").map((key) => `${key}*`);
+    driver.transaction(() => {
+      driver.exec(`delete from "${SYNC_OUTBOX_TABLE}"`);
+      driver.exec(`delete from "${SYNC_OUTBOX_RELAY_TABLE}"`);
+      driver.exec(`delete from "${SYNC_SEEN_TABLE}"`);
+      // Stream ids derive from the old owner's streamKey; the new owner's
+      // relays never held those streams.
+      driver.exec(`delete from "${SYNC_PURGE_TABLE}"`);
+      driver.exec(
+        `delete from "${SYNC_META_TABLE}" where ${prefixes.map(() => "key glob ?").join(" or ")}`,
+        prefixes,
+      );
+      driver.exec(
+        `insert or ignore into "${SYNC_OUTBOX_TABLE}" (event_id, payload_json, envelope_json, pushed_at) ` +
+          `select event_id, payload_json, '', null from "${SYNC_DEFERRED_TABLE}" where retry_after_ms is null`,
+      );
+    });
+  };
+
+  // Whether `base` already holds everything this device would send it: its
+  // backfill ran and no event, sealed or still pending, awaits it.
+  const relayCaughtUp = (base: string): boolean =>
+    getMeta(backfillMarkerKey(base)) !== null &&
+    listUnsealedOutbox().length === 0 &&
+    claimPushBatch(base).length === 0;
+
   // Bound the outbox (a send queue, not an archive): drop an event only after
   // every currently configured relay has an exact acknowledgement for it.
   // Push cursors remain useful high-water marks and new-relay markers, but are
@@ -1229,6 +1272,8 @@ export function createStore(
     claimPushBatch,
     markBatchDelivered,
     resetRelaySyncState,
+    resetOwnerSyncState,
+    relayCaughtUp,
     pruneOutbox,
     backfillOutboxForNewRelay,
     insertPendingOutboxEvent,

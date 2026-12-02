@@ -146,7 +146,10 @@ We would rather state this plainly than have you infer it:
   phrase. The random-nonce collision bound (NIST SP 800-38D) is ~2³² messages
   per key; SimplySync is far below that at any realistic device volume, but the
   ceiling is fixed rather than enforced, and one `dataKey` covers both envelopes
-  and blob chunks.
+  and blob chunks. The only rotation is a move to a new phrase:
+  `rekeyAppOwner()` (TypeScript engine) re-seeds current rows under a new owner
+  and closes the old one on the relays; it cannot recall what was already
+  pulled with the old phrase.
 
 ---
 
