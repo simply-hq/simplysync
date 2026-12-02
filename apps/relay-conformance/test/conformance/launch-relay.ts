@@ -66,22 +66,33 @@ export function cleanupGoBinary(): void {
   }
 }
 
-export async function getFreePort(): Promise<number> {
-  return new Promise((resolvePort, reject) => {
+// The port is probed here and bound later by another process, seconds later for
+// Cloudflare (migrations run in between). A port the OS hands out itself
+// (listen(0)) comes from the ephemeral range, which is exactly where every
+// outgoing connection in the run — health polls, wrangler's internals — takes
+// its local port, so one of them could grab it first and the relay died on
+// EADDRINUSE. Below both Linux's (32768+) and macOS's (49152+) ephemeral ranges
+// nothing but another explicit bind can collide; `handedOut` rules out the
+// relays this run launches in parallel.
+const handedOut = new Set<number>();
+
+function canListen(port: number): Promise<boolean> {
+  return new Promise((resolveListen) => {
     const srv = createServer();
     srv.unref();
-    srv.on("error", reject);
-    srv.listen(0, () => {
-      const address = srv.address();
-      if (address && typeof address === "object") {
-        const port = address.port;
-        srv.close(() => resolvePort(port));
-      } else {
-        srv.close();
-        reject(new Error("Could not determine a free port"));
-      }
-    });
+    srv.once("error", () => resolveListen(false));
+    srv.listen(port, () => srv.close(() => resolveListen(true)));
   });
+}
+
+export async function getFreePort(): Promise<number> {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const port = 20_000 + Math.floor(Math.random() * 12_000);
+    if (handedOut.has(port)) continue;
+    handedOut.add(port);
+    if (await canListen(port)) return port;
+  }
+  throw new Error("Could not find a free port in 20000-31999");
 }
 
 function sleep(ms: number): Promise<void> {
