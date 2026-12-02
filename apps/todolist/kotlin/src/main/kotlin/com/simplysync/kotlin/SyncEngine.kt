@@ -23,6 +23,11 @@ import kotlinx.serialization.json.Json
 
 private const val MNEMONIC_PROFILE_META = "identity:mnemonicProfile"
 
+// Pages one pass pulls from one relay before yielding (TS
+// `MAX_PULL_PAGES_PER_PASS`). Bounds a pass against a relay whose opaque cursor
+// never stops changing; an honest backlog resumes on the next pass.
+private const val MAX_PULL_PAGES_PER_PASS = 1_000
+
 /**
  * The local-first sync engine — the Kotlin port of `@simplysync/engine`. It owns
  * the local SQLite database, the HLC clock, the outbox, the reactive query cache,
@@ -857,13 +862,18 @@ class SyncEngine(
                 if (pushed == 0) lock.withLock { reseedingRelays.remove(base) }
                 // Likewise, pull until the relay returns an empty page. Guard
                 // against a buggy relay returning data without advancing its
-                // cursor so one sync call cannot spin forever.
-                while (true) {
-                    val cursorKey = "cursor:$base"
+                // cursor so one sync call cannot spin forever. The cursor is
+                // opaque, so a relay that keeps minting new ones cannot be told
+                // from a long backlog: the page bound ends the pass and the next
+                // one resumes from the stored cursor.
+                val cursorKey = "cursor:$base"
+                val visitedCursors = hashSetOf(lock.withLock { store.getMeta(cursorKey) ?: "" })
+                for (pageIndex in 0 until MAX_PULL_PAGES_PER_PASS) {
                     val before = lock.withLock { store.getMeta(cursorKey) ?: "" }
-                    val page = pullAndApply(base, id)
+                    val page = pullAndApply(base, id, visitedCursors)
                     changed += page.changed
                     val after = lock.withLock { store.getMeta(cursorKey) ?: "" }
+                    visitedCursors += after
                     if (page.pulled == 0 || after == before) break
                 }
                 anySuccess = true
@@ -976,7 +986,11 @@ class SyncEngine(
         store.setMeta(marker, "1")
     }
 
-    private suspend fun pullAndApply(base: String, identity: Identity): PullPage {
+    private suspend fun pullAndApply(
+        base: String,
+        identity: Identity,
+        visitedCursors: Set<String> = emptySet(),
+    ): PullPage {
         val cursorKey = "cursor:$base"
         val after = lock.withLock { store.getMeta(cursorKey) ?: "" }
         // An owner the relay has never seen is "nothing to pull yet", not a
@@ -1016,6 +1030,13 @@ class SyncEngine(
             handleWipedRelay(base)
             lock.withLock { store.setMeta(epochKey, epoch) }
             return PullPage(emptySet(), 0)
+        }
+        // A cursor this pass already moved past means the relay regressed or is
+        // cycling; following it would replay pages forever. Refuse the page
+        // before applying or recording anything, so the next pass resumes from
+        // the last forward step.
+        if (result.nextCursor != after && result.nextCursor in visitedCursors) {
+            throw PullCursorCycleException()
         }
         return lock.withLock {
             // The suspension above is a window in which restoreAppOwner/resetAppOwner
@@ -1274,7 +1295,11 @@ class SyncEngine(
      * errors carry a status; anything else (socket/DNS/timeout) is network-level,
      * which we read as unreachable.
      */
+    private class PullCursorCycleException :
+        Exception("pull cursor returned to one already visited in this sync")
+
     private fun classifyError(e: Throwable): ClassifiedFailure {
+        if (e is PullCursorCycleException) return ClassifiedFailure("serverError", null, describe(e))
         val status = (e as? RelayClient.RelayException)?.status
             ?: return ClassifiedFailure("unreachable", null, describe(e))
         val kind = when {

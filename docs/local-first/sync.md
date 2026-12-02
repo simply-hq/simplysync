@@ -350,10 +350,19 @@ re-issue a cursor an earlier deployment already handed out — see
 Correctness comes from authenticated clients applying row-level LWW, not from
 the order in which the relay returns events.
 
-The monotonic cursor is a relay contract. The engine stores it opaquely and
-checks only whether `nextCursor` differs from the previous string; it does not
-prove numeric forward progress. A custom relay that regresses or oscillates its
-cursor can cause replay or an indefinitely draining sync call.
+The monotonic cursor is a relay contract. The engine stores it opaquely, so it
+cannot prove forward progress; it bounds each pass instead. Within one sync
+pass, per relay, the drain stops when a page is empty or leaves the cursor
+unchanged, refuses a page whose `nextCursor` is one the pass already moved past
+(a regressing or cycling relay) and reports it as a non-terminal `serverError`
+without applying the page or recording that cursor, and stops after 1,000 pages
+either way. The next pass resumes from the stored cursor, so an honest backlog
+larger than one pass still drains, just over several passes. What the bound does
+not catch: a relay that regresses to a cursor this pass has not seen (for
+example, back to `""` at the start of a later pass) makes the engine re-pull
+events it already holds. Those are skipped by `_sync_seen` or re-applied as LWW
+no-ops, so the cost is traffic, not correctness. Every engine (TypeScript,
+Swift, Kotlin) applies the same rules.
 
 ## Go relay
 
