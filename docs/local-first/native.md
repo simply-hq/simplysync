@@ -201,7 +201,7 @@ tests; an Android app injects its own `android.database`-backed driver. Treat th
 protocol core as pinned: **update it wholesale, don't fork it**, or clients stop
 being able to sync with each other.
 
-**Extra over Swift:** encrypted DB snapshots for relay-free device switches.
+**Encrypted DB snapshots** for relay-free device switches, as in Swift and TypeScript.
 `SnapshotCrypto` ports the envelope — AES-256-GCM keyed either by the recovery
 phrase (`deriveBackupKeyBytes`, SLIP-21 `["SimplySync","BackupKey"]`) or by a
 passphrase (PBKDF2-HMAC-SHA256, default 600k iterations) — and the engine's
