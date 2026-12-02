@@ -31,6 +31,7 @@
 		AABB0000000000000000002C /* Sources/SimplySync/Kit/Envelope.swift in Sources */ = {isa = PBXBuildFile; fileRef = AABB0000000000000000002B /* Sources/SimplySync/Kit/Envelope.swift */; };
 		AABB0000000000000000002E /* Sources/SimplySync/Kit/HLC.swift in Sources */ = {isa = PBXBuildFile; fileRef = AABB0000000000000000002D /* Sources/SimplySync/Kit/HLC.swift */; };
 		AABB00000000000000000030 /* Sources/SimplySync/Kit/Identity.swift in Sources */ = {isa = PBXBuildFile; fileRef = AABB0000000000000000002F /* Sources/SimplySync/Kit/Identity.swift */; };
+		AABB000000000000000000F1 /* Sources/SimplySync/Kit/SnapshotCrypto.swift in Sources */ = {isa = PBXBuildFile; fileRef = AABB000000000000000000F0 /* Sources/SimplySync/Kit/SnapshotCrypto.swift */; };
 		AABB00000000000000000032 /* Sources/SimplySync/Kit/RelayClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = AABB00000000000000000031 /* Sources/SimplySync/Kit/RelayClient.swift */; };
 		AABB00000000000000000034 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = AABB00000000000000000033 /* Assets.xcassets */; };
 		AABB00000000000000000036 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = AABB00000000000000000035 /* PrivacyInfo.xcprivacy */; };
@@ -61,6 +62,7 @@
 		AABB0000000000000000002B /* Envelope.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Envelope.swift; sourceTree = "<group>"; };
 		AABB0000000000000000002D /* HLC.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HLC.swift; sourceTree = "<group>"; };
 		AABB0000000000000000002F /* Identity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Identity.swift; sourceTree = "<group>"; };
+		AABB000000000000000000F0 /* SnapshotCrypto.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SnapshotCrypto.swift; sourceTree = "<group>"; };
 		AABB00000000000000000031 /* RelayClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RelayClient.swift; sourceTree = "<group>"; };
 		AABB00000000000000000033 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		AABB00000000000000000035 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
@@ -120,6 +122,7 @@
 				AABB0000000000000000002B /* Envelope.swift */,
 				AABB0000000000000000002D /* HLC.swift */,
 				AABB0000000000000000002F /* Identity.swift */,
+				AABB000000000000000000F0 /* SnapshotCrypto.swift */,
 				AABB00000000000000000031 /* RelayClient.swift */,
 			);
 			path = Kit;
@@ -246,6 +249,7 @@
 				AABB0000000000000000002C /* Sources/SimplySync/Kit/Envelope.swift in Sources */,
 				AABB0000000000000000002E /* Sources/SimplySync/Kit/HLC.swift in Sources */,
 				AABB00000000000000000030 /* Sources/SimplySync/Kit/Identity.swift in Sources */,
+				AABB000000000000000000F1 /* Sources/SimplySync/Kit/SnapshotCrypto.swift in Sources */,
 				AABB00000000000000000032 /* Sources/SimplySync/Kit/RelayClient.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
