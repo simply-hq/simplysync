@@ -327,6 +327,51 @@ that platform.
 
 Both call your `reloadApp` afterward so the UI re-evaluates against the new owner.
 
+Restoring a phrase whose owner a re-key has closed throws
+`EngineError.ownerClosed` (the relay answered `410`), not `.noBackup`: tell the
+user that phrase was retired and ask for the new one.
+
+### Re-key after a leaked phrase
+
+`rekeyAppOwner` moves this device's data to a **new** owner and keeps every
+row: the opposite of reset. Every configured relay is re-seeded with the
+current rows under the new owner, then the old owner is closed on each relay
+that holds the new copy, so the leaked phrase stops working there.
+
+```swift
+// UX: run it from a synced device, behind a confirm that says what it does:
+// "Creates a new recovery phrase and deletes the synced copy under the old one.
+// Your other devices will need the new phrase."
+let result = try await engine.rekeyAppOwner() // or rekeyAppOwner(recoveryKey: phrase)
+showRecoveryPhrase(result.owner.recoveryKey)  // the only credential from now on
+
+if result.closed.contains(where: { $0.outcome == .pending || $0.outcome == .failed }) {
+    // A relay was unreachable or still uploading. Its old copy is kept and the
+    // old credential is remembered; retry later (boot also retries on its own).
+    let again = await engine.closePreviousAppOwner()
+}
+```
+
+- `closed` has one `OwnerCloseResult(url:outcome:message:)` per configured
+  relay: `.closed`, `.notFound` (the relay never held the old owner, or the
+  transport is app-supplied, like iCloud, and has no close), `.pending` (not
+  attempted: no new copy there yet), or `.failed`.
+- `closeOldOwner: false` re-keys without closing anything; the old credential
+  is then forgotten.
+- No reload: `appOwner` is the new owner immediately.
+- Other devices get `.notSynced(error:terminal: true, status: 410)` once the
+  old owner is closed. Restore the new phrase on them with `restoreAppOwner`,
+  after letting them sync before the re-key, because restore replaces local
+  data.
+- Throws `EngineError.rekeyRefused`, changing nothing, under
+  `externalAppOwner`, for an invalid or current credential, or while an earlier
+  re-key's close is still pending.
+
+Re-keying cannot recall data someone already pulled with the old phrase, and
+blob chunks are not migrated. See
+[…my recovery phrase leaks?](./sync.md#my-recovery-phrase-leaks) for the
+crash-safety guarantees and limits.
+
 ## Syncing with a relay
 
 ### Connecting a relay & sync state
@@ -355,7 +400,7 @@ The engine also syncs opportunistically after local writes. Watch progress with
 | `.synced(lastSyncedAt:)` | Up to date. |
 | `.notSynced(error:terminal:status:)` | Failed. |
 
-A **terminal** failure (auth/quota/bad request — 400/401/403/413) won't fix itself
+A **terminal** failure (auth/quota/bad request — 400/401/403/410/413) won't fix itself
 by retrying the same batch, so the engine backs the poller off (still retrying on
 the next explicit `sync()`). A nonterminal `429` uses the same five-minute
 backoff; network and 5xx errors retry at the normal cadence.

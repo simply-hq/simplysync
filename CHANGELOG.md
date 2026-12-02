@@ -51,6 +51,11 @@ operators) observe without any code change on their side.
   `pending`, and `closePreviousAppOwner()` (also run at boot when sync is
   automatic) retries the close. Blobs are not migrated. TypeScript engine
   only. (#20)
+- Swift engine: `rekeyAppOwner(recoveryKey:closeOldOwner:)` and
+  `closePreviousAppOwner()`, with the TypeScript semantics, crash order and
+  `<name>:retiringOwner` slot; boot retries a pending close whenever
+  transports are configured. Refusals throw `EngineError.rekeyRefused`.
+  `RelayClient.closeOwner()` calls `POST /v1/owner/close`.
 
 ### Changed
 
@@ -92,6 +97,10 @@ operators) observe without any code change on their side.
 
 ### Fixed
 
+- Swift: restoring an owner a re-key has closed throws
+  `EngineError.ownerClosed` (the relay answered `410`) instead of
+  `EngineError.noBackup`. **Behaviour change** for apps that switch
+  exhaustively over `EngineError`: it gains `ownerClosed` and `rekeyRefused`.
 - A sync pass now always terminates. Each pass pulls at most 1,000 pages per
   relay and refuses a page whose cursor the pass already moved past, reporting
   a non-terminal `serverError`; the next pass resumes from the stored cursor.

@@ -7,7 +7,7 @@ so the package API exercised by consumers cannot drift from the todo client.
 It ships a near-complete port of `@simplysync/engine` (`Sources/SimplySync/Engine/`):
 a typed schema, a local SQLite store, typed `insert`/`update`/`upsert` mutations,
 reactive SQL queries (`LiveQuery`, the SwiftUI `useQuery` analog), owner
-restore/reset, and the push/pull/last-writer-wins sync loop — the same developer
+restore/reset/re-key, and the push/pull/last-writer-wins sync loop — the same developer
 experience as the React version. See the
 [**Client API → Swift**](../../../docs/local-first/guide.swift.md)
 guide. The engine builds on the `Sources/SimplySync/Kit/` protocol port below.
@@ -102,7 +102,7 @@ pieces. It is **byte-verified** against the real JS implementation (see
     Query.swift        Query<Row>, reactive cache, LiveQuery (the useQuery analog)
     RowDecoder.swift   decode SQLite rows into Decodable structs
     SyncTypes.swift    MutationResult, AppOwner, SyncState, Transport, config/deps
-    SyncEngine.swift   mutations, typed queries, sync loop, owner restore/reset
+    SyncEngine.swift   mutations, typed queries, sync loop, owner restore/reset/re-key
 SimplySyncDemo/
   AppSchema.swift      the demo's schema + TodoRow + query
   AppModel.swift       wires createSync(deps) and owns the engine

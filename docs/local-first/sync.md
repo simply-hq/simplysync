@@ -292,13 +292,15 @@ Body: { "ownerId": string }
   owner → `404`, and close never creates one.
 - It cannot un-leak anything. Whoever holds the phrase may already have pulled
   and decrypted the log. Close is the last step of a re-key, which the
-  TypeScript engine runs as one call, `engine.rekeyAppOwner()` — see
+  TypeScript and Swift engines run as one call, `engine.rekeyAppOwner()` — see
   […my recovery phrase leaks?](#my-recovery-phrase-leaks).
 - Anyone holding the token can call it, the attacker included. That costs the
   user a re-key, never data.
-- The engine treats a `410` as a terminal `badRequest` failure carrying
-  `status: 410`; it does not re-upload the way it does after a wiped relay.
-  Apps should prompt for the new phrase. Some relays predate this endpoint and
+- The TypeScript and Swift engines treat a `410` as a terminal `badRequest`
+  failure carrying `status: 410`; they do not re-upload the way they do after a
+  wiped relay, and restoring a closed owner reports the phrase as retired
+  (`EngineError.ownerClosed` in Swift) instead of "no backup". Apps should
+  prompt for the new phrase. Some relays predate this endpoint and
   answer `404`, which looks like an unknown owner.
 
 ### `PUT` / `GET` / `HEAD /v1/blobs/:hash` — blob chunks
@@ -585,7 +587,9 @@ re-seeds every configured relay through the same backfill a
 [wiped relay](#the-relays-data-is-reset-or-lost) gets: one upsert per current
 row, under the new owner. Unsent edits are rows, so they travel with it.
 Events this build kept opaque (tables or columns from a newer app version)
-cannot be rebuilt from rows, so they are queued as-is.
+cannot be rebuilt from rows, so they are queued as-is. (The Swift outbox
+holds only sealed envelopes, so there the reset leaves a durable marker and
+the next backfill seals those events under whichever owner it runs as.)
 
 Then, unless `{ closeOldOwner: false }`, it closes the old owner
 (`POST /v1/owner/close`) on each relay that has accepted the new owner's copy —
@@ -594,7 +598,8 @@ still uploading is reported `pending` and keeps the old owner's data. The old
 credential stays in secure storage (`<name>:retiringOwner`) until every
 configured relay answers `closed` (a `410` counts) or `notFound`; the app
 retries with `engine.closePreviousAppOwner()`, and boot retries on its own when
-transports are configured and `autoSync` is on. A pending close never blocks
+transports are configured and `autoSync` is on (Swift has no `autoSync`
+switch, so whenever transports are configured). A pending close never blocks
 the local switch, and nothing is deleted on a relay that lacks the new copy.
 
 **Other devices** still hold the old phrase. Once the old owner is closed they
@@ -619,7 +624,10 @@ writes are ordered so that every stopping point boots into a consistent state:
 
 While the two writes are apart the engine has no identity, so no sync pass can
 seal, push, or record delivery; the reset runs again in the same turn as the
-switch to drop anything a pass already in flight wrote.
+switch to drop anything a pass already in flight wrote. The Swift engine's
+Keychain call is synchronous, so it runs all three writes inside one hold of
+its engine lock instead; a pass already awaiting the network compares its
+owner under that lock before it selects, records or applies anything.
 
 **What re-keying cannot do.** Anyone who already pulled the old log keeps it
 and the old phrase decrypts it forever — close deletes only the relays' copies.
@@ -693,8 +701,8 @@ what the design guarantees; availability is what self-hosting is for.
   chunks are a larger source of growth than tombstones.
 - Relay auth is a bearer capability; rotating the write key in place is not
   implemented. A leaked phrase is handled by moving to a new owner:
-  `rekeyAppOwner()` in the TypeScript engine (the Swift and Kotlin ports do not
-  have it yet). It re-seeds current rows, not history, cannot reach data
+  `rekeyAppOwner()` in the TypeScript and Swift engines (the Kotlin port does
+  not have it yet). It re-seeds current rows, not history, cannot reach data
   already pulled with the old phrase, and leaves blobs to the app
   ([details](#my-recovery-phrase-leaks)).
 - A stored recovery credential that reads back but does not parse (a corrupted
