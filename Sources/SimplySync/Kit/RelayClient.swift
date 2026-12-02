@@ -182,6 +182,19 @@ public struct RelayClient {
         return try JSONDecoder().decode(Health.self, from: data)
     }
 
+    /// POST /v1/owner/close — delete everything the relay holds for this owner
+    /// and refuse its token from then on (`410`). Idempotent on the relay; an
+    /// owner it never held answers `404`. Thrown as `RelayError.http`.
+    public func closeOwner() async throws {
+        var request = URLRequest(url: baseURL.appendingPathComponent("v1/owner/close"))
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(relayAuth)", forHTTPHeaderField: "Authorization")
+        request.httpBody = try JSONEncoder().encode(["ownerId": ownerId])
+        let (data, response) = try await session.data(for: request)
+        try check(response, data)
+    }
+
     /// HEAD /v1/blobs/:hash — whether the relay already holds this chunk.
     public func hasBlob(_ hash: String) async throws -> Bool {
         var request = try blobRequest(hash)

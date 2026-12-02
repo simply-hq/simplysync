@@ -221,6 +221,51 @@ final class Store {
         return purged
     }
 
+    /// Set by a re-key: the next backfill queues the opaque deferred events
+    /// (newer-schema payloads, unknown tables) under whichever owner it runs as.
+    static let carryDeferredKey = "rekey:carryDeferred"
+
+    /// Re-key: keep every app row, tombstone and deferred event, forget what
+    /// belongs to the old owner's relay accounts. The outbox goes whole — its
+    /// envelopes are sealed under the old owner's key and name its ownerId, so
+    /// they must never be pushed for the new one — and so do the seen set and
+    /// every relay's `cursor:`/`push:`/`backfill:`/`epoch:` key, configured or
+    /// merely remembered. The next pass re-seeds each relay through the
+    /// ordinary backfill, one upsert per current row, unsent edits included.
+    ///
+    /// Opaque deferred events cannot be rebuilt from rows, and this engine
+    /// only stores sealed envelopes, so instead of queueing them unsealed (as
+    /// the TypeScript engine does) the reset leaves a durable marker in the
+    /// same transaction and the backfill seals them under the owner it runs
+    /// as. Safe under either owner: a stop before the new credential is saved
+    /// boots the old owner, whose relays dedupe the re-seed.
+    func resetOwnerSyncState() throws {
+        guard let driver else { return }
+        try driver.transaction {
+            try driver.exec("delete from \"\(Self.outboxTable)\"")
+            try driver.exec("delete from \"\(Self.seenTable)\"")
+            try driver.exec(
+                "delete from \"\(Self.metaTable)\" where key glob 'cursor:*' or key glob 'push:*' "
+                    + "or key glob 'backfill:*' or key glob 'epoch:*'")
+            try driver.exec(
+                "insert or replace into \"\(Self.metaTable)\" (key, value) values (?, '1')",
+                [.text(Self.carryDeferredKey)])
+        }
+    }
+
+    /// Whether `base` already holds everything this device would send it: its
+    /// backfill ran and no outbox event sits above its push high-water mark.
+    /// The Swift outbox seals on write and tracks delivery per relay by that
+    /// mark, so this is the whole of the TypeScript `relayCaughtUp`.
+    func relayCaughtUp(_ base: String) -> Bool {
+        guard getMeta("backfill:\(base)") != nil,
+              let rows = try? driver?.select(
+                "select 1 from \"\(Self.outboxTable)\" where event_id > ? limit 1",
+                [.text(getMeta("push:\(base)") ?? "")])
+        else { return false }
+        return rows.isEmpty
+    }
+
     func wipeLocalData() {
         guard let driver else { return }
         for table in schema.tableNames { try? driver.exec("delete from \"\(table)\"") }

@@ -13,6 +13,8 @@ public enum EngineError: Error, CustomStringConvertible {
     /// `restoreAppOwner` found the owner closed (`410`): this credential was
     /// retired by a re-key, most likely because it leaked. Ask for the new one.
     case ownerClosed
+    /// `rekeyAppOwner` refused; nothing was changed. The payload says why.
+    case rekeyRefused(String)
 
     public var description: String {
         switch self {
@@ -20,6 +22,8 @@ public enum EngineError: Error, CustomStringConvertible {
             return "No backup found for this recovery phrase (the relay is empty or unreachable). Nothing was changed. Use force to switch to a new owner."
         case .ownerClosed:
             return "This recovery key or phrase was retired and its data deleted from the sync service. Nothing was changed."
+        case .rekeyRefused(let reason):
+            return reason
         case .databaseNotReady:
             return "Database not ready."
         case .identityNotReady:
@@ -110,6 +114,9 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
 
     private var bootTask: Task<Void, Never>!
     private let mnemonicKey: String
+    /// The credential of an owner this device re-keyed away from, kept only
+    /// until every configured relay has closed it (`rekeyAppOwner`).
+    private let retiringKey: String
 
     public init(schema: Schema, config: SyncEngineConfig, deps: SyncEngineDeps) {
         self.schema = schema
@@ -121,6 +128,7 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
         self.defaultPollMs = config.syncIntervalMs > 0 ? config.syncIntervalMs : 60_000
         self.pollIntervalMs = config.syncIntervalMs > 0 ? config.syncIntervalMs : 60_000
         self.mnemonicKey = "\(config.name):mnemonic"
+        self.retiringKey = "\(config.name):retiringOwner"
         self.cache.onError = { [weak self] message in self?.setError(message) }
         self.bootTask = Task.detached(priority: .utility) { [weak self] in
             guard let self else { return }
@@ -152,6 +160,9 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
             if !transports.isEmpty {
                 Task { await self.sync() }
                 startPolling()
+                // Finish a re-key's close that a crash or an unreachable relay
+                // left pending. (This engine has no explicit-only sync mode.)
+                Task { await self.closePreviousAppOwner() }
             }
         } catch {
             setError(describe(error))
@@ -265,6 +276,174 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
             switchOwner(recoveryKey: key, identity: derived)
         }
         deps.reloadApp?()
+    }
+
+    /// Move this device's data to a NEW owner — the response to a leaked
+    /// recovery key or phrase (the `rekeyAppOwner` analog). Unlike
+    /// reset/restore, every local row and tombstone is kept: the engine adopts
+    /// the new credential, forgets its delivery state, and re-seeds every
+    /// configured relay with the current rows under the new owner. Unsent
+    /// edits are rows, so they travel too. Nothing reloads; `appOwner` is the
+    /// new owner afterwards.
+    ///
+    /// `recoveryKey` supplies the new credential; by default a fresh 12-word
+    /// phrase is minted. The returned `owner.recoveryKey` is the only
+    /// credential from now on — show it to the user.
+    ///
+    /// With `closeOldOwner` (default `true`) the old owner is then closed
+    /// (`POST /v1/owner/close`) on each relay that has accepted the new
+    /// owner's copy, and `closed` reports each relay. A relay that is
+    /// unreachable or has not caught up is `pending` (or `failed` if the close
+    /// itself failed) and the old credential stays in secure storage as
+    /// `<name>:retiringOwner` until `closePreviousAppOwner()` — also run at
+    /// boot when transports are configured — closes it everywhere.
+    ///
+    /// Throws `EngineError.rekeyRefused`, changing nothing, when
+    /// `externalAppOwner` supplies the identity, when the key is invalid or is
+    /// the current one, or when an earlier re-key's close is still pending.
+    @discardableResult
+    public func rekeyAppOwner(recoveryKey: String? = nil,
+                              closeOldOwner: Bool = true) async throws -> RekeyResult {
+        await bootTask.value
+        if config.externalAppOwner != nil {
+            // The next boot would read the app's credential, not the one stored here.
+            throw EngineError.rekeyRefused(
+                "This app supplies its own owner (externalAppOwner); re-key it there. Nothing was changed.")
+        }
+        let next: Identity
+        if let recoveryKey {
+            guard let derived = try? IdentityDeriver.derive(from: recoveryKey) else {
+                throw EngineError.rekeyRefused("Invalid recovery key or phrase.")
+            }
+            next = derived
+        } else {
+            next = try IdentityDeriver.derive(from: BIP39.createMnemonic())
+        }
+        // Secure storage and SQLite cannot share a transaction, so this order is
+        // what makes every crash point boot consistently (docs/local-first/
+        // sync.md, "Re-keying"):
+        //   1. retiring credential stored -> boots as the old owner; it names
+        //      the current owner, so closePreviousAppOwner drops it.
+        //   2. delivery state reset       -> boots as the old owner with every
+        //      relay re-seeded under it (deduped). The re-key did not happen.
+        //   3. new credential stored      -> boots as the new owner on a reset
+        //      database: backfill re-seeds it, then the pending close runs.
+        // The Keychain API is synchronous, so all three run inside one hold of
+        // the engine lock: no pass can seal, push or record delivery between
+        // them, which the TypeScript engine needs a null identity and a second
+        // reset to guarantee. Passes already awaiting the network compare their
+        // snapshot owner under the lock before writing anything.
+        let (previous, owner): (Identity, AppOwner) = try lock.withLock {
+            guard let previous = identity, store.driver != nil else {
+                throw EngineError.identityNotReady
+            }
+            if next.ownerId == previous.ownerId {
+                throw EngineError.rekeyRefused(
+                    "That is the current recovery key or phrase. Nothing was changed.")
+            }
+            if closeOldOwner {
+                // One slot: overwriting it would leave the earlier leaked owner open.
+                if let pending = retiringIdentity(), pending.ownerId != previous.ownerId {
+                    throw EngineError.rekeyRefused(
+                        "An earlier re-key is still closing the previous owner. Run closePreviousAppOwner() first. Nothing was changed.")
+                }
+                deps.secureStorage.setItem(retiringKey, previous.recoveryKey)
+            }
+            do {
+                try store.resetOwnerSyncState()
+            } catch {
+                if closeOldOwner { deps.secureStorage.removeItem(retiringKey) }
+                throw error
+            }
+            deps.secureStorage.setItem(mnemonicKey, next.recoveryKey)
+            identity = next
+            appOwnerValue = AppOwner(
+                id: next.ownerId, recoveryKey: next.recoveryKey,
+                writeKey: next.relayAuth, mnemonic: next.mnemonic)
+            return (previous, appOwnerValue!)
+        }
+        var closed: [OwnerCloseResult] = []
+        if closeOldOwner {
+            closed = await closePreviousAppOwner()
+        } else if !lock.withLock({ transports }).isEmpty {
+            Task { await self.sync() }
+        }
+        return RekeyResult(owner: owner, previousOwnerId: previous.ownerId, closed: closed)
+    }
+
+    /// Finish closing the owner an earlier `rekeyAppOwner` moved away from:
+    /// sync, then close it on every configured relay that holds the new
+    /// owner's copy. Returns `[]` when no close is pending. The old credential
+    /// is forgotten once every configured relay reports `closed` or `notFound`.
+    @discardableResult
+    public func closePreviousAppOwner() async -> [OwnerCloseResult] {
+        await bootTask.value
+        let pair: (current: Identity, retiring: Identity)? = lock.withLock {
+            guard let current = identity, let retiring = retiringIdentity() else { return nil }
+            // A re-key that stopped before its new credential was saved leaves
+            // the retiring credential naming the owner this device still uses
+            // (as does restoring the old phrase later). Closing it would retire
+            // live data.
+            if retiring.ownerId == current.ownerId {
+                deps.secureStorage.removeItem(retiringKey)
+                return nil
+            }
+            return (current, retiring)
+        }
+        guard let (current, retiring) = pair else { return [] }
+        // Land the re-seed first; the per-relay check below is what gates the close.
+        await sync()
+        let bases: [String]? = lock.withLock {
+            identity?.ownerId == current.ownerId ? transports.map { Self.normalizeBase($0.url) } : nil
+        }
+        guard let bases else { return [] }
+        var results: [OwnerCloseResult] = []
+        for base in bases {
+            if !lock.withLock({ store.relayCaughtUp(base) }) {
+                results.append(OwnerCloseResult(url: base, outcome: .pending))
+                continue
+            }
+            results.append(await closeOwner(base: base, retiring: retiring))
+        }
+        // With no relay configured nothing could be closed yet; keep the
+        // credential for when one is.
+        if !results.isEmpty, results.allSatisfy({ $0.outcome == .closed || $0.outcome == .notFound }) {
+            lock.withLock {
+                if retiringIdentity()?.ownerId == retiring.ownerId {
+                    deps.secureStorage.removeItem(retiringKey)
+                }
+            }
+        }
+        return results
+    }
+
+    private func closeOwner(base: String, retiring: Identity) async -> OwnerCloseResult {
+        // Close is a relay endpoint. An app-supplied transport (iCloud, …) keeps
+        // the old owner's ciphertext in storage the phrase alone cannot reach,
+        // and has nothing to call.
+        guard let client = transport(for: base, identity: retiring) as? RelayClient else {
+            return OwnerCloseResult(url: base, outcome: .notFound,
+                                    message: "This transport has no owner close.")
+        }
+        do {
+            try await client.closeOwner()
+            return OwnerCloseResult(url: base, outcome: .closed)
+        } catch RelayClient.RelayError.http(410, _) {
+            // Already closed — by an earlier attempt, or by whoever else holds
+            // the leaked token. Either way the old data is gone from this relay.
+            return OwnerCloseResult(url: base, outcome: .closed)
+        } catch RelayClient.RelayError.http(404, _) {
+            return OwnerCloseResult(url: base, outcome: .notFound)
+        } catch RelayClient.RelayError.http(let status, _) {
+            return OwnerCloseResult(url: base, outcome: .failed, message: "close failed: \(status)")
+        } catch {
+            return OwnerCloseResult(url: base, outcome: .failed, message: describe(error))
+        }
+    }
+
+    /// The stored retiring credential, if it still derives. Caller holds the lock.
+    private func retiringIdentity() -> Identity? {
+        deps.secureStorage.getItem(retiringKey).flatMap { try? IdentityDeriver.derive(from: $0) }
     }
 
     /// Outbox events that have not reached any relay yet. Caller holds the lock.
@@ -686,17 +865,22 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
         table: String, rowId: String, hlc: String,
         value: [String: JSONValue]
     ) throws -> PreparedOutbox {
+        try sealOutbox(
+            SyncPayload(schemaVersion: config.schemaVersion, table: table, op: "upsert",
+                        rowId: rowId, hlc: hlc, value: value),
+            eventId: hlc)
+    }
+
+    private func sealOutbox(_ payload: SyncPayload, eventId: String) throws -> PreparedOutbox {
         guard let identity else { throw EngineError.identityNotReady }
-        let payload = SyncPayload(schemaVersion: config.schemaVersion, table: table, op: "upsert",
-                                  rowId: rowId, hlc: hlc, value: value)
         let envelope = try Envelope.encrypt(
-            identity: identity, eventId: hlc, deviceId: deviceId,
+            identity: identity, eventId: eventId, deviceId: deviceId,
             createdAt: Self.isoNow(), payload: payload)
         let data = try JSONEncoder().encode(envelope)
         guard let json = String(data: data, encoding: .utf8) else {
             throw EngineError.outboxEncodingFailed
         }
-        return PreparedOutbox(eventId: hlc, envelopeJson: json)
+        return PreparedOutbox(eventId: eventId, envelopeJson: json)
     }
 
     private func writeOutbox(_ event: PreparedOutbox, using driver: SqliteDriver) throws {
@@ -889,6 +1073,10 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
         // On upgrade the cursor is unset and starts at "" (re-push once; relay dedupes).
         let cursorKey = "push:\(base)"
         let pending: [(eventId: String, json: String)] = lock.withLock {
+            // A re-key swapped the owner after this pass took its snapshot: the
+            // outbox now holds the new owner's envelopes, which the old owner's
+            // relay account would refuse. The pass the swap queued sends them.
+            guard self.identity?.ownerId == identity.ownerId else { return [] }
             let after = store.getMeta(cursorKey) ?? ""
             guard let rows = try? store.driver?.select(
                 "select event_id, envelope_json from \"\(Store.outboxTable)\" where event_id > ? order by event_id asc limit 1000",
@@ -932,6 +1120,7 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
     /// echoed back to that same relay on the next cycle.
     private func backfillOutboxForNewRelay(base: String) {
         lock.withLock {
+            carryDeferredAfterRekey()
             let marker = "backfill:\(base)"
             guard store.getMeta(marker) == nil else { return }
             if store.getMeta("push:\(base)") != nil {
@@ -955,6 +1144,20 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
             }
             store.setMeta(marker, "1")
         }
+    }
+
+    /// After a re-key, queue the opaque deferred events (newer-schema payloads,
+    /// tables or values this build cannot write) under the current owner: they
+    /// cannot be rebuilt from rows, so they travel as-is, ahead of the row
+    /// backfill so a payload claims its event id first. Caller holds the lock.
+    private func carryDeferredAfterRekey() {
+        guard store.getMeta(Store.carryDeferredKey) != nil, let driver = store.driver else { return }
+        for item in store.opaqueDeferredEvents(afterEventId: nil, limit: Int.max) {
+            guard let payload = try? Envelope.decodePayload(item.payloadJson),
+                  let event = try? sealOutbox(payload, eventId: item.eventId) else { continue }
+            try? writeOutbox(event, using: driver)
+        }
+        store.deleteMeta(Store.carryDeferredKey)
     }
 
     private func pullAndApply(base: String, identity: Identity,
