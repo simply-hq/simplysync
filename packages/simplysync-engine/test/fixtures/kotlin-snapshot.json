@@ -1,0 +1,116 @@
+{
+    "generatedBy": "apps/todolist/kotlin/src/test/kotlin/com/simplysync/kotlin/SnapshotImportExportTest.kt (writesTheKotlinVectorForTheTypeScriptTest)",
+    "recoveryKey": "dinner genre despair voice consider above hole grab fossil category suit off",
+    "passphrase": "ﬁx-the-Åle",
+    "ownerId": "VFv3YlOryw94SuLlx42mFQ",
+    "recoveryKeyed": {
+        "format": "simplysync-db-snapshot",
+        "version": 1,
+        "keying": "recovery-phrase",
+        "ownerId": "VFv3YlOryw94SuLlx42mFQ",
+        "cipher": {
+            "algo": "AES-256-GCM",
+            "nonce": "9aWx8t2lsQJBh-Xv",
+            "tag": "jDYOved7MjRVjMN_Nbwnxg"
+        },
+        "ciphertext": "316KRXC7pQMQD-Gmj3bw31BtYqUv0W-o_8dWtaMK5gN7Ix6fDX7l8nSWj06i7Rx5AIoBl3uacaoBDsGk58RQ5ilxc5M4I8CTLklkcFiWDYYyvGWE-_OULsFqYyPPEtVj5j39fIDBI4UP_NLeK2KulaQtRfn1TaKyGnYmWEvBZ34GVTfNw3BfzGiik4wZy89mOfRbrNEoq5lO4FWZkOwJ9aQp4sU2Uq0ojyHFfcmj934uIunoY2jXSaJL-CpaDRc1uvB0czV31k6bGPora3ZQfY1tOUnORkG-4Nazi2vhBSCqx55QVRwCfQY2TcrSnTs-G-ELJI6Gu1zykxxcUzRzbCXxvTXuTBEXLprn0kbcxVnZmQYQaxhOMOS6-3nka-31zkhaNzRw3fgZcq6uFtX77U47bF2dG5NOuRe9Kc77Y3zxwrNPG3IimnyilRN92ERTz2Sc8ZNiHv0Mbzgo_gn4K45Elh2on5NNkj0qiqvxLZoBDUDnLbAv0wE3R6DJS-1Hj8J-ZZM8nq2KahJI_Ge9ddbwrFPf85LN4ks6O-ToCXCdvMPUUg7JbW7Ac4NqarFUopFFK2VeOiVKf2PLhs7XPZ2epvQqDKOFvh6TdK363veD-5qI6Up8GgQzyHui01mlgo-AVbTBVilRosj9LY80G-1uiXMRO1UMi228j1AtAw4Gdzjpg-C3nGEz7EEKRGfh3Fh42E40wQMg3dF9xm3XV0G0UD2mC2p8Kn-iglpvQMd-vDrMo3lovvSvU4CdG-EmMgZ31yJ3fTy8D7kp-gJ_BEIYpC3PkymbNw8-km6QT8mk6L3Dl6zyF_bFtijkDUlIFk6Ln7rVakHSMT98iDL7A0Rh7OWSlkJT4Ls2-hOgCUb4uB2kV9-BvHsG4vSafm6Wttm16gqZR2RJuZ4jAlVHr1cVkv84pKYFRJNaiP8w_KxmCqwr517aHnmOdSLAgxP4fCa817TVtVGtVzapS55xqlwl5d_5eH2EYaN4L9_7EO4uF1JP_lFx8befHOBnD0FWjwFDGsL8771mhIQkBlQCHx0nCbDIva6P3lgSPkZ7ZmEmandEtHhJbp6tCwNV4LyG0kn72yZEwhO4MueijX-LYT5XMsmyksNMN2soMqFqXFH_9XWY-yUHcpL2biBPyWiAE005Zu2ASKIGyuGoi3x846qlkVMxLnqKwL478k2jFImq_MCFBJGHbcJxkYyOnFiJy2dhiV0zRYjciY6omhHovxedl5JoYfMJMSMR3Wq90OWUgbwuCA-YQUTFuwZtrMhUSeqyVly8Iq7dXNmy-zam4YkuLLE5Mb79Bda9ionpNCw0WeJsdekgp9HkBGV5VkFrf6RmKUN05fi-04PVi0vtpZJwMN7KL5S8HTzCPtgf0kY_BWzSVTjdqm01chgZXAv2m-_WRJtLYX2GI60UjevZsa_Ccn9wk7dtsUr5_dQ8mgefYZ08OfLme1uXmTooN8FtHvkfhnl6SwUB8EkA1BIkmpqY1cSL7hjCwMY"
+    },
+    "passphraseKeyed": {
+        "format": "simplysync-db-snapshot",
+        "version": 1,
+        "keying": "passphrase",
+        "kdf": {
+            "algo": "PBKDF2",
+            "hash": "SHA-256",
+            "iterations": 600000,
+            "salt": "GmMTAvCUP1f94JX82aicEQ"
+        },
+        "cipher": {
+            "algo": "AES-256-GCM",
+            "nonce": "tSpVXdg9gJBUyKpu",
+            "tag": "_sZ1Z2NLnfEKmHLg3OgQsg"
+        },
+        "ciphertext": "bsoiZ8zl9yMYBlgDajGOour4jM_nEIpn2SoMnBukDGiKWmU1EhG1MR8ggiX-lERUC96M_5gQ9yndlsOPXfAUbUujPYmbIs4f4R-bAObYXsQctT7L9vP07IQUH-WfEluaBwKebEDV8syAJbGCrLgYNcDv0s_JXg0UVBkJtTzXpQ-zm_xDvwmTf2ftl0jbA9OdXs-PoyYYJ7DcjpyjH9U-Le7J1RLmHnsxUM_IF7Epy1URd0jPCBtmvBoRWeR0NR0DllVoww1hvZvX0k1xOrznWuZArt7BvCXDvt158dfEyRo8yU1ce8gceMxi93etSM8npGCU6gwOSU6MH7c3nmajRhHccf1d0V1tAisz2S4OIXKlLTEO2011svhv0gab-iIg1S-ljxNU-mKxordavrWpj-JTh7yg1EvJAqZb4sErxNpmE5BkEya5w2ONfAmhkdER6iHfYkU-339Ar1gcUVz7kfgHJMZPoDiyVXRr2PRX3DppzaI6NaUUxtK0xjXINvGf-mxad7vujNxuJIPilXBxTWVTUM3sPkN0Wcu87YxaXIBlGT0D7A090KZ54AYdY_swFRSwYfss3nhGcuhuBlWnPESdKaO3-qod7hbhB7oZQe7Rul6O_T1ZFFm1dUGOLZ33oEKYivRsoszHm1dv_6SAABs6iNYu03SwWemzVjftm_kD4n-AcnSkYIVTu2W9PA08zuPZWYd__ikwTUPUePuF0zJPFHT3dVuN34qGAQUvP_Ab1f4Aact0iYqXDSjrF5sEaT9GMcUZ-yQ96U6YZd1mTAkqKNvfrjdnTdv5X3T9VaiplnuLUDv6Rn2sKEYXP9EvkYrvYon05JDTMrvZF7iEJTJCOZue2XjDVrDutTcWlY-KJyMMloQ4sZl4blsDzSS3xo196mKh5Y5ilJ7zBbBEfatgxDPg3EBNT4Kvg_KNbldzhf219nYrxx0uKlKn-9S4Vtio7iEVNkBgxOcXuPjmUpIj-CNdD4NLOSX1h8mvrFFqOrfmRTePu-JpLfeI5r7qoOHwOR3si2IVko0ZWoBPDP7_pHvlfrENhtkCMBfuKcOyGp_LGzZiA7D-kHeVjqeKtQkxGSgtP4sUCha8Tgeu6A1GnyuF3BJiVllrXvebnpZv00l04KtuNWx7X4cnHBIABXQQRYckPFTA0OtA4hsEJpZVHJuev6XTxfnbKI-n3TrhKnTu_ZuTEYCORdsw4UzIQlZZb978h1VYtKnVoV4dYRrbTbkYhUIDHDRODDGaTVX5XCTVQmO7c0AOlZ2GOyPkZi2XemdWmGQlbNQTYR7SyiOhGHelTtK-1xewpQc0RYRg04d5QB5FRJBS1RgrH5bp5SDhvzVPS8baLasR00omamhYRiCZnVs89WW-6ZQCzCRTtj0AKcZhr-Pkm7R7xA1rqcVqhc0KoSvA4ckO2D1E0b5ObW-NZUbL0QkN8D1hqr1urMcDUN5jJR2q1FQwgGL54xOX0abiD3se2fy8iEtU0euJK9nIqfZXrv8"
+    },
+    "expected": {
+        "tables": {
+            "account": [
+                {
+                    "createdAt": "2026-12-02T16:40:27.310549Z",
+                    "id": "VzN0lnet3JuhVinn_pZl3g",
+                    "isDeleted": 0,
+                    "name": "Checking",
+                    "updatedAt": "00mx6cqqpa-0000-oYFGIOn9lcA"
+                },
+                {
+                    "createdAt": "2026-12-02T16:40:27.312329Z",
+                    "id": "YeWtuTMslwXcRKOL5gyGrA",
+                    "isDeleted": 1,
+                    "name": "Old",
+                    "updatedAt": "00mx6cqqpc-0001-oYFGIOn9lcA"
+                }
+            ],
+            "ledger": [
+                {
+                    "accountId": "VzN0lnet3JuhVinn_pZl3g",
+                    "amount": -450,
+                    "createdAt": "2026-12-02T16:40:27.311149Z",
+                    "id": "cFlEbG37APITdpdq5bPADw",
+                    "isDeleted": 0,
+                    "note": null,
+                    "updatedAt": "00mx6cqqpb-0000-oYFGIOn9lcA"
+                },
+                {
+                    "accountId": "VzN0lnet3JuhVinn_pZl3g",
+                    "amount": 12.5,
+                    "createdAt": "2026-12-02T16:40:27.311665Z",
+                    "id": "e4yNAnrjXfnQbmTjzIi-3g",
+                    "isDeleted": 0,
+                    "note": "café ☕",
+                    "updatedAt": "00mx6cqqpb-0001-oYFGIOn9lcA"
+                }
+            ]
+        },
+        "meta": {
+            "cursor:http://relay.test": "99",
+            "epoch:http://relay.test": "epoch-1",
+            "hlc:counter": "1",
+            "hlc:time": "1796229627312",
+            "relay:history": "1"
+        }
+    },
+    "legacy": {
+        "recoveryKey": "auto govern bike subway suit bonus kingdom enter online blame daughter skin",
+        "ownerId": "wEA0hjktihqMPsWSCIIrgw",
+        "simplySyncOwnerId": "KC-KEgqQLElq2srutN6JUQ",
+        "recoveryKeyed": {
+            "format": "simplysync-db-snapshot",
+            "version": 1,
+            "keying": "recovery-phrase",
+            "ownerId": "wEA0hjktihqMPsWSCIIrgw",
+            "cipher": {
+                "algo": "AES-256-GCM",
+                "nonce": "JU6HNRK3Qw0jR94k",
+                "tag": "nqAmwsOt81KlfwsntrA-PA"
+            },
+            "ciphertext": "E567eHjMtE4_T4PVzXETCAh6dE7RPMd1rPRlBkCapuVgdGJYANInJWu12X2_1oekHumh9vr6VYXuZVU2fA6ae4RYLpupWKT4aNgBh2NsB9nB0R1XXvshpQ8nITzOSLjZT096O3c1s372J6sY21DZDoXkT8HnQbS_AS20PeIh1sDe7Ug0nWHsAZxWX6fejQxDghthOMNlMArijGJpZ89JuNHGQ1qId-Ae_1Q7hDUhm7uYnAqqsK8PJcFiHV0K3XXO3JjwjIamwTxfDkfTaG7gtzC-qITLYMkPIi6m93a8wLbVeJ6WiY6af7EbuYsAy7HUBmZS1pACXvUHykUAm-44oYBrm0YYK945U13vjBGPdzx0yAX9hQj4Yz2SFTVaCuFUXBZSQfUK_q68JzbCihURurLxshKkAYS3ITfbBGw7nMTNzM3bY5uLP9H2DjsUaDyVLyTFV044HRTIyoVQtC8jsQM64mRYmPaLNVVOTSmV4cZg9hnIWah4kLNeCxmNw3nngcEo8eFeZFkX1K93DYFLMwvT1ruSTBqn2V5wWXgVcuLYc4II_Mg"
+        },
+        "passphraseKeyed": {
+            "format": "simplysync-db-snapshot",
+            "version": 1,
+            "keying": "passphrase",
+            "kdf": {
+                "algo": "PBKDF2",
+                "hash": "SHA-256",
+                "iterations": 600000,
+                "salt": "dClMWQnpnM_GIui5Uq5OxQ"
+            },
+            "cipher": {
+                "algo": "AES-256-GCM",
+                "nonce": "WsyFRfcGd_qbXFG-",
+                "tag": "jtnWqEnt4RyFNH1xrgzB-w"
+            },
+            "ciphertext": "n6MWLK6DOj-pF6eivAlN48wR2jCN7DOUaQ9RgznwJXND_TmzkcF4p_mq6Uf1clIk4ITiaT2GCxLIoWS7wDY-i5ELYwWFBb5F4c_krQ7ZhjRfNWpO4a5k3n_mAKgHXLzHV0RvACRabKTFnj5eYdDv9j_1P65Ty1-1aNDVZEI-FQ-q0PN-SInvX5Iu5vwZSXYxo6VhEYrHAvUNMiLh0dyyDeJI9KZnxqCSBcVvMdEDK8V7fbOgR1HHF_J-t5mbfHVOGD7kmmE4DKTLBc8KFAaY6nuVjtfV9aUjOfHqVqnBUQIVRiZ-KaDBW5if__825dRqKt-q_Mc7eeVFnIQgVK_l6aTWgBvVe3_w70N_OblzgzSTAExxU7jxmPaYUrLp7kSbc-QZvx4J-9s7ndgnXu7lH_YgbPp2YytvbvxeN3KP1exOofjKJV30FttkeO8VB9uZv7Yr4owSqiHQuCZl4tPpcdnbwJnVAVuiTCrabPku4KWMgb_798WrXLWuuHCLbAwgahsmmMC6_V54BkINU5vxHAK7GXOe6KCrPbpp7yIr8r8xefNn2F0"
+        }
+    }
+}

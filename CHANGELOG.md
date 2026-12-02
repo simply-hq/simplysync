@@ -26,6 +26,13 @@ operators) observe without any code change on their side.
   `closeOwner()` (a default that fails, so existing implementations compile).
   The backfill that seeds a new, wiped or re-keyed relay now also carries
   opaque deferred events.
+- Kotlin engine: `exportDatabase(passphrase)` and `importDatabase(file,
+  recoveryKey, passphrase)`, with the TypeScript file format and semantics:
+  one read transaction, portable metadata only, full validation before any
+  write, credential-first write order with write-back on failure. Files move
+  between Kotlin and TypeScript in both directions and both keyings, proven by
+  checked-in vectors each way. A legacy Evolu-profile owner's file restores
+  only on Kotlin; other engines refuse it.
 - `createIdFromString(input)` derives a stable row id from a string (SHA-256,
   first 16 bytes, base64url, the same shape as `createId`), so two devices
   doing the same follow-up work write one row instead of two. It is async.

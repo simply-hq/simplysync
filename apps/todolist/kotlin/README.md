@@ -62,7 +62,7 @@ runtimeOnly("org.xerial:sqlite-jdbc:3.45.3.0")
 | `Envelope.kt` | The on-the-wire `SyncEnvelope` (AES-256-GCM, ct‖tag) + `SyncPayload`. |
 | `RelayClient.kt` | `POST/GET /v1/events`, `POST /v1/owner/close` and `PUT/HEAD/GET /v1/blobs/:hash` over OkHttp with the `relayAuth` bearer token. |
 | `Blob.kt` | Encrypted blob chunks + manifest (`encryptBlob` / `decryptBlob` port); caller-managed. |
-| `SnapshotCrypto.kt` | Encrypted DB-snapshot envelope (recovery-phrase + passphrase keyings). |
+| `SnapshotCrypto.kt` | Encrypted DB-snapshot envelope (recovery-phrase + passphrase keyings), used by the engine's `exportDatabase` / `importDatabase`. |
 
 Plus the **engine layer** (the `@simplysync/engine` port):
 
@@ -71,10 +71,10 @@ Plus the **engine layer** (the `@simplysync/engine` port):
 | `Schema.kt` | Typed schema DSL (`Column.id`/`nonEmptyString`/`finiteNumber`/`nullable`, …) + system columns. |
 | `SqliteDriver.kt` | `SqliteDriver` interface + a JDBC-backed `JdbcSqliteDriver` (no Android dep). |
 | `SecureStorage.kt` | `SecureStorage` interface + an in-memory impl. |
-| `Store.kt` | DDL + system columns, `_sync_*` tables, `writeRow`, value coercion. |
+| `Store.kt` | DDL + system columns, `_sync_*` tables, `writeRow`, value coercion, snapshot read/validate/replace. |
 | `Query.kt` | `Query<T>` + a reactive cache. |
 | `EngineTypes.kt` | `MutationResult`, `AppOwner`, `SyncState`, `Transport`, config/deps. |
-| `SyncEngine.kt` | Mutations, typed reactive `StateFlow` queries, sync loop, owner restore/reset/re-key. |
+| `SyncEngine.kt` | Mutations, typed reactive `StateFlow` queries, sync loop, owner restore/reset/re-key, encrypted database export/import. |
 
 ## Build & test
 
@@ -87,7 +87,11 @@ Plus the **engine layer** (the `@simplysync/engine` port):
 identity profiles, envelope round-trips, snapshot crypto, HLC, canonical JSON,
 PBKDF2). `EngineTest.kt` covers the engine: schema → DDL, mutations, identity
 upgrade detection, typed reactive queries, soft deletes, validation, and a live
-two-device round-trip.
+two-device round-trip. `SnapshotImportExportTest.kt` covers `exportDatabase` /
+`importDatabase`, including the TypeScript-written vector in
+`src/test/resources/typescript-snapshot.json` (regenerate it with the script
+beside it) and, with `-PsnapshotFixtureOut=<path>`, the Kotlin-written vector
+the TypeScript engine's `kotlin-snapshot.test.ts` reads.
 
 ## Using it
 
