@@ -35,16 +35,19 @@ class RekeyOwnerTest {
     private class Died : Error("the process died here")
 
     // A secure storage that "dies" on its first write of `key`: `persist` says
-    // whether the value lands first. Nothing after that point in the engine
-    // runs, as with a killed process; the test then reboots on the same files.
+    // whether the value lands first, and `onDeath` runs at that instant. Nothing
+    // after that point in the engine runs, as with a killed process; the test
+    // then reboots on the same files.
     private class DyingStorage(seed: Map<String, String>, val key: String, val persist: Boolean) : SecureStorage {
         val inner = InMemorySecureStorage(seed)
+        var onDeath: (() -> Unit)? = null
         private var armed = true
         override fun getItem(key: String) = inner.getItem(key)
         override fun setItem(key: String, value: String) {
             if (armed && key == this.key) {
                 armed = false
                 if (persist) inner.setItem(key, value)
+                onDeath?.invoke()
                 throw Died()
             }
             inner.setItem(key, value)
@@ -501,6 +504,53 @@ class RekeyOwnerTest {
         }
     }
 
+    @Test
+    fun aFailedCredentialWriteLetsNoPushInFlightRecordDeliveryOnTheResetDatabase() = runBlocking {
+        val relay = OwnerRelay("http://relay.test")
+        network(relay)
+        val inner = InMemorySecureStorage(mapOf(mnemonicKey to Bip39.generate()))
+        var keystoreDown = false
+        val storage = object : SecureStorage by inner {
+            override fun setItem(key: String, value: String) {
+                if (keystoreDown && key == mnemonicKey) throw IOException("keystore unavailable")
+                inner.setItem(key, value)
+            }
+        }
+        val d = seeded(listOf(relay), storage)
+        try {
+            val oldId = d.engine.appOwner()!!.id
+            val oldKey = inner.getItem(mnemonicKey)
+            val gate = CompletableDeferred<Unit>()
+            relay.pushGate = gate
+            d.engine.insert("note", "body" to "in flight")
+            relay.pushBlocked.await()
+            // Written after that batch was read, so it waits in the outbox.
+            d.engine.insert("note", "body" to "unsent")
+            keystoreDown = true
+            try {
+                d.engine.rekeyAppOwner()
+                fail("the credential write was set to fail")
+            } catch (e: IOException) {
+                // The reset ran; the new credential never landed.
+            }
+            keystoreDown = false
+            // The push answers only now, after the reset emptied the outbox.
+            // Recording it would vouch for a relay that never got "unsent".
+            gate.complete(Unit)
+            d.engine.sync()
+
+            assertEquals(oldId, d.engine.appOwner()!!.id)
+            assertEquals(oldKey, inner.getItem(mnemonicKey))
+            assertNull(inner.getItem(retiringKey))
+            assertTrue(relay.closeCalls.isEmpty())
+            val rows = d.notes().map { it.updatedAt }
+            assertTrue(d.notes().any { it.body == "unsent" })
+            assertTrue(relay.eventIds(oldId).containsAll(rows))
+        } finally {
+            d.engine.close()
+        }
+    }
+
     // ----- Crash points --------------------------------------------------------
     // Each test lets the process die at one step, then boots a fresh engine on
     // the same database file and secure storage.
@@ -520,6 +570,12 @@ class RekeyOwnerTest {
         first.engine.sync()
         relay.offline = false
         val before = first.notes()
+        // The throw only stops the re-key; the engine's background passes would
+        // carry on under the old identity and write into the reset database
+        // (a push mark, a backfill sealed for the old owner) that the reboot
+        // then trusts. A dead process writes nothing more, so close the engine
+        // right there: this runs under the engine lock, ahead of any such pass.
+        dying.onDeath = { first.engine.close() }
         try {
             first.engine.rekeyAppOwner()
             fail("the storage was set to die")
@@ -560,7 +616,7 @@ class RekeyOwnerTest {
             assertTrue(ids.containsAll(c.before.map { it.updatedAt }))
             assertFalse(c.relay.owner(c.oldOwner.id)!!.closed)
             assertTrue(c.relay.closeCalls.isEmpty())
-            assertTrue(c.reboot.engine.getSyncState() is SyncState.Synced)
+            until { c.reboot.engine.getSyncState() is SyncState.Synced }
         } finally {
             c.reboot.engine.close()
         }
@@ -575,7 +631,8 @@ class RekeyOwnerTest {
             assertEquals(c.before, c.reboot.notes())
             assertTrue(c.before.any { it.body == "sealed, unsent" })
             until { c.storage.getItem(retiringKey) == null }
-            assertTrue(c.reboot.engine.getSyncState() is SyncState.Synced)
+            // Boot queues its own pass beside the close's; it may still be running.
+            until { c.reboot.engine.getSyncState() is SyncState.Synced }
             assertEquals(c.before.map { it.updatedAt }.sorted(), c.relay.eventIds(owner.id).sorted())
             assertTrue(c.relay.owner(c.oldOwner.id)!!.closed)
             assertTrue(c.relay.mismatchedPushes.isEmpty())

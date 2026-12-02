@@ -468,7 +468,13 @@ class SyncEngine(
                 store.resetOwnerSyncState()
                 deps.secureStorage.setItem(mnemonicKey, next.recoveryKey)
             } catch (e: Exception) {
-                // The reset alone is a harmless re-seed of the old owner.
+                // The reset alone is a harmless re-seed of the old owner, but
+                // only if nothing from before it is recorded on top. A pass in
+                // flight still holds `previous` and records by instance; a fresh
+                // one makes its late push mark or pull page drop, as after an
+                // import. Otherwise its mark would vouch for edits the reset
+                // just took out of the outbox and the backfill would skip them.
+                identity = previous.copy()
                 if (closeOldOwner) runCatching { deps.secureStorage.removeItem(retiringKey) }
                 throw e
             }
