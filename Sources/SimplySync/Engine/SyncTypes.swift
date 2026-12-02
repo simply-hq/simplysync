@@ -49,6 +49,42 @@ public struct AppOwner: Equatable {
     }
 }
 
+/// One relay's answer to closing a re-keyed-away owner — the Swift port of
+/// `OwnerCloseResult`.
+public struct OwnerCloseResult: Equatable {
+    public enum Outcome: String, Equatable {
+        /// The relay deleted the old owner's data (or had already closed it: `410`).
+        case closed
+        /// The relay never held the old owner, predates the close endpoint, or
+        /// is an app-supplied transport with no close; nothing left to retry.
+        case notFound
+        /// Not attempted: this relay has not accepted the new owner's copy yet
+        /// (unreachable, or still uploading).
+        case pending
+        /// The close request itself failed; `message` says how.
+        case failed
+    }
+
+    public let url: String
+    public let outcome: Outcome
+    public let message: String?
+
+    public init(url: String, outcome: Outcome, message: String? = nil) {
+        self.url = url
+        self.outcome = outcome
+        self.message = message
+    }
+}
+
+/// The result of `rekeyAppOwner` — the Swift port of `RekeyResult`.
+public struct RekeyResult: Equatable {
+    /// The new owner. Its `recoveryKey` is now the only credential.
+    public let owner: AppOwner
+    public let previousOwnerId: String
+    /// One entry per configured relay; empty when `closeOldOwner` is false.
+    public let closed: [OwnerCloseResult]
+}
+
 /// A relay endpoint — the Swift port of `Transport`.
 public struct Transport: Equatable {
     public enum Kind: String { case http = "Http", webSocket = "WebSocket" }
