@@ -185,6 +185,13 @@ jobs:
     # macOS minutes bill ~10× Linux; run on main, nightly, and manually.
     if: github.event_name != 'pull_request'
     runs-on: macos-15
+    # GitHub's macOS arm64 pool sometimes never assigns a runner ("not acquired
+    # by Runner of type hosted even after multiple attempts", about 1 run in 10
+    # in November 2026). That says nothing about the code, so it must not turn
+    # main red. The job still shows as failed on its own; the run stays green.
+    # Per-PR coverage is unchanged: swift-package gates the Swift port and
+    # todo-e2e-linux gates cross-platform sync.
+    continue-on-error: true
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
