@@ -84,10 +84,10 @@ data** — see `encryptPayload` in
   AAD, so the ciphertext can't be re-bound to a different owner/event either.
 - **Tamper with, swap, or reorder blob chunks.** Each chunk is
   content-hash-verified before decryption and AEAD-bound to its owner/blob/index.
-  (Blob encryption exists only as TypeScript protocol primitives today — no
-  engine uploads or downloads blobs for you — and the Swift and Kotlin ports do
-  not handle blobs at all, so a blob written by one platform is not readable by
-  the others.)
+  (Blob encryption exists as low-level primitives in the TypeScript protocol
+  and the Swift kit, which read each other's blobs — no engine uploads or
+  downloads blobs for you. The Kotlin port does not handle blobs at all, so it
+  cannot read a blob written by the others.)
 - **Recover your key or phrase from `relayAuth`.** `relayAuth` and `dataKey` are
   independent derivation outputs; one does not reveal the other. The relay only
   ever stores the **SHA-256 hash** of `relayAuth`, never the value itself.
