@@ -81,7 +81,7 @@ public enum IdentityDeriver {
         recoveryKeyPrefix + Base64URL.encode(Crypto.randomBytes(32))
     }
 
-    private static func decodeRecoveryKey(_ recoveryKey: String) throws -> Data {
+    static func decodeRecoveryKey(_ recoveryKey: String) throws -> Data {
         guard recoveryKey.hasPrefix(recoveryKeyPrefix) else { throw IdentityError.badRecoveryKeyPrefix }
         let body = String(recoveryKey.dropFirst(recoveryKeyPrefix.count))
         guard let secret = Base64URL.decode(body), secret.count == derivedKeyBytes else {
