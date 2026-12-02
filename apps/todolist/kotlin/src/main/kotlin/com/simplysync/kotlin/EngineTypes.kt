@@ -127,4 +127,9 @@ class SyncEngineDeps(
     val reloadApp: (() -> Unit)? = null,
 )
 
-class EngineException(message: String) : Exception(message)
+/**
+ * A refused engine operation. `status` carries the relay's HTTP status when
+ * one decided the refusal — `410` means the owner was closed on purpose
+ * (retired by a re-key), so the app should ask for the new recovery phrase.
+ */
+class EngineException(message: String, val status: Int? = null) : Exception(message)

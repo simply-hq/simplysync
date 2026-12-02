@@ -286,6 +286,7 @@ class SyncEngine(
         if (!force) {
             val bases = lock.withLock { transports.map { normalizeBase(it.url) } }
             var found: Pair<MnemonicIdentityProfile, Identity>? = null
+            var retired = false
             for (candidate in candidates) {
                 for (base in bases) {
                     val identity = candidate.second
@@ -295,13 +296,23 @@ class SyncEngine(
                             identity.ownerId,
                             identity.relayAuth,
                         ).pull("")
-                    }.getOrNull()
-                    if (result != null && result.events.isNotEmpty()) {
+                    }
+                    // 410: the owner was closed on purpose (POST /v1/owner/close),
+                    // most likely because this credential leaked. Never adopt it.
+                    if ((result.exceptionOrNull() as? RelayClient.RelayException)?.status == 410) retired = true
+                    if (result.getOrNull()?.events?.isNotEmpty() == true) {
                         found = candidate
                         break
                     }
                 }
                 if (found != null) break
+            }
+            if (found == null && retired) {
+                throw EngineException(
+                    "This recovery key or phrase was retired and its data deleted from the sync service. " +
+                        "Nothing was changed.",
+                    status = 410,
+                )
             }
             if (found == null) {
                 throw EngineException(
