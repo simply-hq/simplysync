@@ -341,4 +341,146 @@ class Store(private val schema: Schema, private val config: SyncEngineConfig) {
 
     fun readRow(table: String, id: String): Map<String, SqliteValue>? =
         driver?.select("select * from \"$table\" where id = ?", listOf(SqliteValue.Text(id)))?.firstOrNull()
+
+    // ----- Snapshot (exportDatabase / importDatabase) ---------------------------
+
+    /**
+     * What a snapshot may carry between devices — the TypeScript rule plus this
+     * port's device-local keys. `push:`/`backfill:` say what THIS device's
+     * outbox delivered, and the outbox is not in the file: carrying them would
+     * make the importer skip re-seeding relays that never got the exporter's
+     * pending edits. The profile marker is rewritten from the adopted
+     * credential, and the deferred-scan keys describe a table that starts empty.
+     */
+    private fun isPortableMetaKey(key: String): Boolean =
+        !key.startsWith("push:") && !key.startsWith("backfill:") &&
+            !key.startsWith("deferred:opaque:") &&
+            key != MNEMONIC_PROFILE_META && key != LEGACY_IMPORTED_KEY
+
+    /**
+     * Every row of every schema table (tombstones and system columns included)
+     * and the portable meta, read in ONE transaction so cursors can't run ahead
+     * of the rows they describe while another connection commits. Returns the
+     * canonical-JSON `DbSnapshot`; [credentials] are its identity fields.
+     */
+    fun exportSnapshot(credentials: Map<String, String>, exportedAt: String): String {
+        val driver = driver ?: throw EngineException("Database not ready.")
+        val tables = LinkedHashMap<String, JsonValue>()
+        val meta = LinkedHashMap<String, JsonValue>()
+        driver.transaction {
+            for (table in schema.tableNames) {
+                tables[table] = JsonValue.Arr(
+                    driver.select("select * from \"$table\"").map { row -> JsonValue.Obj(row.mapValues { it.value.toJson() }) },
+                )
+            }
+            for (row in driver.select("select key, value from \"$META\"")) {
+                val key = (row["key"] as? SqliteValue.Text)?.value ?: continue
+                val value = (row["value"] as? SqliteValue.Text)?.value ?: continue
+                if (isPortableMetaKey(key)) meta[key] = JsonValue.Str(value)
+            }
+        }
+        val fields = linkedMapOf<String, JsonValue>(
+            "format" to JsonValue.Str(SnapshotCrypto.FORMAT),
+            "version" to JsonValue.IntVal(1),
+            "exportedAt" to JsonValue.Str(exportedAt),
+            "tables" to JsonValue.Obj(tables),
+            "meta" to JsonValue.Obj(meta),
+        )
+        for ((name, value) in credentials) fields[name] = JsonValue.Str(value)
+        return JsonValue.Obj(fields).canonical()
+    }
+
+    /** A decrypted snapshot that passed [parseSnapshot]: rows already projected onto this schema. */
+    class ParsedSnapshot(
+        val recoveryKey: String?,
+        val mnemonic: String?,
+        val legacyEvoluMnemonic: String?,
+        val rows: Map<String, List<Map<String, JsonValue>>>,
+        val meta: Map<String, String>,
+    )
+
+    /**
+     * Parse and validate the whole snapshot before anything changes — the
+     * port of TypeScript's `isDbSnapshot` + `validateSnapshot`. The credential
+     * lives outside SQLite, so a malformed file must be refused here, not by a
+     * rolled-back transaction after the credential was already swapped. A table
+     * this schema does not know is checked for shape and then ignored; unknown
+     * columns are dropped and missing ones read NULL, as on the relay path.
+     */
+    fun parseSnapshot(plaintext: String): ParsedSnapshot {
+        val root = runCatching { JsonValue.from(kotlinx.serialization.json.Json.parseToJsonElement(plaintext)) }
+            .getOrElse { throw EngineException("Backup contents are corrupted.") }
+        val fields = (root as? JsonValue.Obj)?.fields
+        fun optionalString(name: String): String? = when (val v = fields?.get(name)) {
+            null -> null
+            is JsonValue.Str -> v.value
+            else -> throw EngineException("Backup contents are not recognized.")
+        }
+        val tables = (fields?.get("tables") as? JsonValue.Obj)?.fields
+        val meta = (fields?.get("meta") as? JsonValue.Obj)?.fields
+        val recoveryKey = optionalString("recoveryKey")
+        val mnemonic = optionalString("mnemonic")
+        val legacy = optionalString(LEGACY_EVOLU_MNEMONIC_FIELD)
+        if (
+            fields == null || (fields["format"] as? JsonValue.Str)?.value != SnapshotCrypto.FORMAT ||
+            (fields["version"] as? JsonValue.IntVal)?.value != 1L || fields["exportedAt"] !is JsonValue.Str ||
+            (recoveryKey == null && mnemonic == null && legacy == null) || tables == null || meta == null
+        ) {
+            throw EngineException("Backup contents are not recognized.")
+        }
+        val portableMeta = LinkedHashMap<String, String>()
+        for ((key, value) in meta) {
+            val text = (value as? JsonValue.Str)?.value ?: throw EngineException("Backup metadata $key must be a string.")
+            // Snapshots from builds before the filter (or another port) may carry these.
+            if (isPortableMetaKey(key)) portableMeta[key] = text
+        }
+        val rows = LinkedHashMap<String, List<Map<String, JsonValue>>>()
+        for ((table, value) in tables) {
+            val items = (value as? JsonValue.Arr)?.items
+                ?: throw EngineException("Backup table $table must contain an array of rows.")
+            val projected = ArrayList<Map<String, JsonValue>>(items.size)
+            val seenIds = HashSet<String>()
+            for (item in items) {
+                val row = (item as? JsonValue.Obj)?.fields ?: throw EngineException("Backup table $table contains a malformed row.")
+                if (!schema.has(table)) continue // a newer schema's table stays out
+                val (written, error) = projectRemoteRow(table, row)
+                if (error != null) throw EngineException(error)
+                for (name in listOf("id", "createdAt", "updatedAt", "isDeleted")) {
+                    if (name !in written) throw EngineException("Backup row $table is missing $name.")
+                }
+                val id = (written.getValue("id") as JsonValue.Str).value
+                // Rows are upserted by id, so a duplicate would silently collapse.
+                if (!seenIds.add(id)) throw EngineException("Backup table $table contains duplicate id $id.")
+                projected += written
+            }
+            if (schema.has(table)) rows[table] = projected
+        }
+        return ParsedSnapshot(recoveryKey, mnemonic, legacy, rows, portableMeta)
+    }
+
+    /**
+     * Replace all local data with a parsed snapshot in one transaction: the
+     * four internal tables start clean (no outbox, seen set or deferred events,
+     * no `push:`/`backfill:` marker, so every relay is re-seeded from the rows)
+     * and every row is written verbatim, keeping its `updatedAt` HLC for LWW.
+     */
+    fun importSnapshot(snapshot: ParsedSnapshot, profileMarker: String) {
+        val driver = driver ?: throw EngineException("Database not ready.")
+        driver.transaction {
+            wipeLocalData()
+            for ((table, rows) in snapshot.rows) for (row in rows) writeRow(table, row)
+            for ((key, value) in snapshot.meta) setMeta(key, value)
+            setMeta(MNEMONIC_PROFILE_META, profileMarker)
+            setMeta(LEGACY_IMPORTED_KEY, "3")
+        }
+    }
 }
+
+/**
+ * The snapshot field a Kotlin owner on [MnemonicIdentityProfile.EVOLU_LEGACY_V1]
+ * exports its phrase under, instead of `recoveryKey`/`mnemonic`. Engines that
+ * only know the SimplySync profile would derive a different owner from the
+ * phrase; without the standard fields they refuse the file instead.
+ */
+internal const val LEGACY_EVOLU_MNEMONIC_FIELD = "legacyEvoluMnemonic"
+internal const val LEGACY_IMPORTED_KEY = "legacyImported"

@@ -1,6 +1,8 @@
 package com.simplysync.kotlin
 
 import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import kotlinx.coroutines.CoroutineScope
@@ -21,7 +23,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import kotlinx.serialization.json.Json
 
-private const val MNEMONIC_PROFILE_META = "identity:mnemonicProfile"
+internal const val MNEMONIC_PROFILE_META = "identity:mnemonicProfile"
 
 // Pages one pass pulls from one relay before yielding (TS
 // `MAX_PULL_PAGES_PER_PASS`). Bounds a pass against a relay whose opaque cursor
@@ -604,6 +606,174 @@ class SyncEngine(
         }
     }
 
+    // ----- Snapshot export / import -------------------------------------------
+
+    /**
+     * An encrypted, portable snapshot of the whole database — the
+     * `exportDatabase` analog and the file a user carries to a new main device
+     * without a relay. Returns the `simplysync-db-snapshot` envelope as JSON
+     * text; writing it somewhere stays with the app.
+     *
+     * By default the file is keyed by the owner's recovery credential, so
+     * restoring needs nothing new. A non-empty [passphrase] protects it with a
+     * separate secret (PBKDF2-SHA256, 600k iterations) instead. Files from
+     * either mode import in the TypeScript engine too, except for an owner on
+     * the legacy Evolu profile, whose phrase only Kotlin derives correctly.
+     */
+    suspend fun exportDatabase(passphrase: String? = null): String {
+        bootJob.join()
+        val (plaintext, owner) = lock.withLock {
+            val owner = identity ?: throw EngineException("The recovery key isn't ready yet. Try again in a moment.")
+            val credentials = if (owner.source == Identity.Source.MNEMONIC &&
+                identityProfile == MnemonicIdentityProfile.EVOLU_LEGACY_V1
+            ) {
+                mapOf(LEGACY_EVOLU_MNEMONIC_FIELD to owner.recoveryKey)
+            } else {
+                listOfNotNull("recoveryKey" to owner.recoveryKey, owner.mnemonic?.let { "mnemonic" to it }).toMap()
+            }
+            store.exportSnapshot(credentials, isoMillisNow()) to owner
+        }
+        val envelope = withContext(Dispatchers.Default) {
+            if (!passphrase.isNullOrEmpty()) {
+                SnapshotCrypto.encryptStringWithPassphrase(passphrase, plaintext)
+            } else {
+                SnapshotCrypto.encryptStringWithKey(
+                    SnapshotCrypto.deriveBackupKeyBytes(owner.recoveryKey), plaintext, owner.ownerId,
+                )
+            }
+        }
+        return json.encodeToString(EncryptedEnvelopeV1.serializer(), envelope)
+    }
+
+    /**
+     * Restore a file from [exportDatabase] (or the TypeScript engine's): adopt
+     * the backup's owner and REPLACE every local row, then reload. The file
+     * proves ownership, so no relay is consulted. A recovery-keyed file needs
+     * [recoveryKey] (default: this device's own credential); a passphrase file
+     * needs [passphrase].
+     *
+     * Everything is checked before anything is written. A file that is not a
+     * snapshot or fails its tag throws [SnapshotCryptoException]
+     * (`invalidEnvelope` / `decryptFailed`); a wrong credential, another owner,
+     * malformed contents or conflicting embedded credentials throw
+     * [EngineException]. Either way nothing changed.
+     *
+     * On success the outbox, seen set and deferred events start empty and no
+     * relay counts as seeded, so every configured relay is re-uploaded from the
+     * restored rows. The `<name>:retiringOwner` slot is left alone, as in
+     * TypeScript: a pending close still finishes, and is dropped if the backup
+     * is that same owner. Under `externalAppOwner` only a backup of that owner
+     * imports, and secure storage is not touched.
+     *
+     * The credential lives in secure storage, outside the SQLite transaction:
+     * it is written first, and written back if the replacement fails. A crash
+     * between the two leaves the next launch on the backup's owner over the
+     * previous rows until the import is run again — the safe side, because the
+     * reverse order would boot the previous owner over the imported rows and
+     * its backfill would upload them under that owner.
+     */
+    suspend fun importDatabase(file: String, recoveryKey: String? = null, passphrase: String? = null) {
+        bootJob.join()
+        val current = lock.withLock { identity }
+            ?: throw EngineException("The recovery key isn't ready yet. Try again in a moment.")
+        val envelope = runCatching { json.decodeFromString(EncryptedEnvelopeV1.serializer(), file) }.getOrNull()
+            ?.takeIf { it.isValid }
+            ?: throw SnapshotCryptoException("invalidEnvelope")
+        val pinned = config.mnemonicIdentityProfile
+        var envelopeOwner: String? = null
+        val plaintext = if (envelope.keying == "passphrase") {
+            if (passphrase.isNullOrEmpty()) throw EngineException("This backup is passphrase-protected.")
+            withContext(Dispatchers.Default) { SnapshotCrypto.decryptStringWithPassphrase(passphrase, envelope) }
+        } else {
+            val secret = recoveryKey ?: current.recoveryKey
+            // A phrase may name an owner on either profile; the file's visible
+            // ownerId says which, and rejects a wrong credential before decrypting.
+            val trimmed = secret.trim()
+            val profiles = if (!trimmed.startsWith(IdentityDeriver.RECOVERY_KEY_PREFIX) && Bip39.isValid(trimmed)) {
+                pinned?.let { listOf(it) }
+                    ?: listOf(MnemonicIdentityProfile.SIMPLYSYNC_V1, MnemonicIdentityProfile.EVOLU_LEGACY_V1)
+            } else {
+                listOf(MnemonicIdentityProfile.SIMPLYSYNC_V1)
+            }
+            val candidates = profiles.mapNotNull { runCatching { IdentityDeriver.derive(secret, it) }.getOrNull() }
+            if (candidates.isEmpty()) throw EngineException("Invalid recovery key or phrase.")
+            val match = candidates.firstOrNull { it.ownerId == envelope.ownerId }
+                ?: throw EngineException("This backup belongs to a different recovery key or phrase.")
+            envelopeOwner = match.ownerId
+            withContext(Dispatchers.Default) {
+                SnapshotCrypto.decryptStringWithKey(SnapshotCrypto.deriveBackupKeyBytes(match.recoveryKey), envelope)
+            }
+        }
+        val snapshot = store.parseSnapshot(plaintext)
+
+        // The profile the next boot will derive the phrase with. A legacy field
+        // is Evolu by definition; the standard fields follow this app's pin.
+        val legacy = snapshot.legacyEvoluMnemonic
+        if (legacy != null && pinned == MnemonicIdentityProfile.SIMPLYSYNC_V1) {
+            throw EngineException("This backup belongs to a legacy Evolu-profile owner, which this app does not use.")
+        }
+        val profile = if (legacy != null) MnemonicIdentityProfile.EVOLU_LEGACY_V1 else pinned ?: MnemonicIdentityProfile.SIMPLYSYNC_V1
+        val derived = listOfNotNull(snapshot.recoveryKey, snapshot.mnemonic, legacy).map { credential ->
+            runCatching { IdentityDeriver.derive(credential, profile) }.getOrNull()
+                ?: throw EngineException("Backup contains an invalid recovery key or phrase.")
+        }
+        val next = derived.first()
+        if (derived.any { it.ownerId != next.ownerId } || (envelopeOwner != null && envelopeOwner != next.ownerId)) {
+            throw EngineException("Backup contains conflicting recovery credentials.")
+        }
+        val nextProfile = if (next.source == Identity.Source.RECOVERY_KEY) MnemonicIdentityProfile.SIMPLYSYNC_V1 else profile
+        val external = config.externalAppOwner != null
+        if (external && next.ownerId != current.ownerId) {
+            // The next boot would read the app's credential, not the backup's,
+            // and upload these rows under that owner.
+            throw EngineException(
+                "This app supplies its own owner (externalAppOwner); only a backup of that owner can be imported. Nothing was changed.",
+            )
+        }
+
+        // Under the engine lock, which every seal, push record and pull apply
+        // also takes; a request in flight drops its result once `identity` moved.
+        lock.withLock {
+            val previousKey = deps.secureStorage.getItem(mnemonicKey)
+            val previousProfile = deps.secureStorage.getItem(mnemonicProfileKey)
+            try {
+                if (!external) {
+                    deps.secureStorage.setItem(mnemonicKey, next.recoveryKey)
+                    deps.secureStorage.setItem(mnemonicProfileKey, nextProfile.storageValue)
+                }
+                store.importSnapshot(snapshot, nextProfile.storageValue)
+            } catch (restoreError: Exception) {
+                if (!external) {
+                    try {
+                        restoreItem(mnemonicKey, previousKey)
+                        restoreItem(mnemonicProfileKey, previousProfile)
+                    } catch (credentialError: Exception) {
+                        throw EngineException(
+                            "Snapshot restore failed and the previous recovery credential could not be restored: " +
+                                "${describe(credentialError)} (restore error: ${describe(restoreError)})",
+                        )
+                    }
+                }
+                throw restoreError
+            }
+            identity = next
+            identityProfile = nextProfile
+            appOwnerValue = AppOwner(next.ownerId, next.recoveryKey, next.relayAuth, next.mnemonic)
+            // Raise, never lower: the restored rows carry the backup's stamps.
+            clock?.seed(
+                store.getMeta("hlc:time")?.toLongOrNull() ?: 0,
+                store.getMeta("hlc:counter")?.toIntOrNull() ?: 0,
+            )
+            cache.refreshAll()
+        }
+        if (lock.withLock { transports }.isNotEmpty()) scope.launch { sync() }
+        deps.reloadApp?.invoke()
+    }
+
+    private fun restoreItem(key: String, value: String?) {
+        if (value == null) deps.secureStorage.removeItem(key) else deps.secureStorage.setItem(key, value)
+    }
+
     // ----- Queries ----------------------------------------------------------
 
     /** Build a reusable query from SQL (+ optional params) and a row mapper. */
@@ -1155,8 +1325,9 @@ class SyncEngine(
             // The owner changed while this request was in flight (restore/reset
             // wiped the outbox). Recording delivery now would write the OLD
             // owner's push cursor into the NEW owner's metadata, which skips its
-            // first backfill.
-            if (this.identity?.ownerId != identity.ownerId) return@withLock
+            // first backfill. Compared by instance: an import of this same
+            // owner's backup also wiped the outbox and must re-seed.
+            if (this.identity !== identity) return@withLock
             for ((eid, _) in pending) {
                 store.driver?.exec(
                     // `pushed_at` marks "reached at least one relay" — keep the earliest via coalesce.
@@ -1273,8 +1444,9 @@ class SyncEngine(
             // the previous owner: applying it would leak that owner's rows into
             // the new owner's database, and recording its cursor would make the
             // new owner's first pull skip everything below it. Drop the page; the
-            // pass the switch queued re-pulls under the new owner.
-            if (this.identity?.ownerId != identity.ownerId) return@withLock PullPage(emptySet(), 0)
+            // pass the switch queued re-pulls under the new owner. By instance:
+            // an import of this same owner replaced the cursor this page started from.
+            if (this.identity !== identity) return@withLock PullPage(emptySet(), 0)
             val changed = HashSet<String>()
             for (envelope in result.events) {
                 val seen = store.driver?.select(
@@ -1672,6 +1844,10 @@ class SyncEngine(
     private fun createId(): String = Base64Url.encode(Crypto.randomBytes(16))
 
     private fun isoNow(): String = Instant.now().toString()
+
+    // JavaScript's `toISOString()` shape, for the snapshot's `exportedAt`.
+    private fun isoMillisNow(): String =
+        DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'").withZone(ZoneOffset.UTC).format(Instant.now())
 
     private fun valuesOf(pairs: Array<out Pair<String, Any?>>): Map<String, JsonValue> {
         val map = LinkedHashMap<String, JsonValue>()
