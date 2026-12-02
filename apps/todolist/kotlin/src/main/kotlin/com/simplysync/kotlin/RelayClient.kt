@@ -11,8 +11,9 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 
 /**
- * Talks to the simplysync relay's `/v1/events` endpoints. The relay only ever
- * sees opaque ciphertext — this client uploads/downloads `SyncEnvelope`s and
+ * Talks to the simplysync relay's `/v1/events` and `/v1/blobs/:hash`
+ * endpoints. The relay only ever sees opaque ciphertext — this client
+ * uploads/downloads `SyncEnvelope`s and encrypted blob chunks and
  * authenticates with the owner's `relayAuth` as a bearer token.
  */
 /** Public boundary mirrored by app-owned native ports; HTTP construction remains internal. */
@@ -164,7 +165,46 @@ class RelayClient(
         }
     }
 
+    /** HEAD /v1/blobs/:hash — whether the relay already holds this chunk. */
+    suspend fun hasBlob(hash: String): Boolean = withContext(Dispatchers.IO) {
+        client.newCall(blobRequest(hash).head().build()).execute().use { response ->
+            if (response.code == 404) return@withContext false
+            if (!response.isSuccessful) throw RelayException(response.code, "")
+            true
+        }
+    }
+
+    /**
+     * PUT /v1/blobs/:hash — upload one stored chunk (`nonce ‖ ciphertext`). The
+     * relay recomputes the hash and dedupes, so re-uploading is harmless.
+     */
+    suspend fun putBlob(hash: String, bytes: ByteArray): Unit = withContext(Dispatchers.IO) {
+        val request = blobRequest(hash).put(bytes.toRequestBody(OCTET_MEDIA)).build()
+        client.newCall(request).execute().use { response ->
+            val body = response.body?.string().orEmpty()
+            if (!response.isSuccessful) throw RelayException(response.code, body)
+        }
+    }
+
+    /** GET /v1/blobs/:hash — the stored chunk bytes, or null when the relay has none. */
+    suspend fun getBlob(hash: String): ByteArray? = withContext(Dispatchers.IO) {
+        client.newCall(blobRequest(hash).get().build()).execute().use { response ->
+            if (response.code == 404) return@withContext null
+            if (!response.isSuccessful) throw RelayException(response.code, response.body?.string().orEmpty())
+            response.body?.bytes() ?: ByteArray(0)
+        }
+    }
+
+    private fun blobRequest(hash: String): Request.Builder {
+        val url = "$base/v1/blobs".toHttpUrl().newBuilder()
+            .addPathSegment(hash)
+            .addQueryParameter("ownerId", ownerId)
+            .build()
+        return Request.Builder().url(url).header("Authorization", "Bearer $relayAuth")
+    }
+
     companion object {
+        private val OCTET_MEDIA = "application/octet-stream".toMediaType()
         private val JSON_MEDIA = "application/json".toMediaType()
         private val json = Json { ignoreUnknownKeys = true; explicitNulls = false }
         val sharedClient: OkHttpClient by lazy { OkHttpClient() }
