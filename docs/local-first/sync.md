@@ -91,9 +91,10 @@ the device rebuilds identical state regardless of pull order.
 ## Identity at boot
 
 > **Status.** Normative for every engine. TypeScript implements it
-> (`packages/simplysync-engine`, `test/identity-boot.test.ts`). **Swift and
-> Kotlin do not yet**: they still treat an invalid credential as absent and
-> mint over it (see the [porting checklist](#porting-checklist)).
+> (`packages/simplysync-engine`, `test/identity-boot.test.ts`), and so does
+> Swift (`Sources/SimplySync`, `IdentityBootTests.swift`). **Kotlin does not
+> yet**: it still treats an invalid credential as absent and mints over it
+> (see the [porting checklist](#porting-checklist)).
 
 Boot must never let a credential it cannot trust adopt rows that belong to
 another owner. A credential that does not parse is not "no credential", and a
@@ -136,12 +137,18 @@ in order; the first matching row applies. "Refuse" means: write nothing to
 secure storage, make no relay request, and fail boot with an `InitError`
 carrying the `kind`.
 
+Because an absent *S* now means "refuse" (row 5) or "first run" (row 6),
+every secure-storage adapter (`expo-secure-store`, Android Keystore-backed
+stores, the Keychain, custom ones) must surface a locked or unavailable store
+as a failed read (throw, or in Swift report it through
+`SecureStorage.canReadItem`), never as an absent value.
+
 | # | Condition | Action |
 | --- | --- | --- |
 | 1 | `externalAppOwner` is set and *E* is not valid (including empty) | Refuse `invalidExternalCredential`. Never fall through to *S*. |
 | 2 | *E* valid, *M* set, *M* ≠ *C* | Refuse `credentialOwnerMismatch`. |
 | 3 | *E* valid | Adopt *C*. Set *M* = *C*. |
-| 4 | Reading *S* throws | Fail boot with an `InitError` (no `kind`), as before. |
+| 4 | Reading *S* throws | Fail boot with an `InitError` (no `kind`), as before. (Swift: `getItem` cannot throw, so a nil read counts as a failed one when `canReadItem` is false, as for a Keychain locked before the first unlock: `EngineError.secureStorageUnavailable`, published as `bootFailure`, and `retryBoot()` runs boot again in place.) |
 | 5 | *S* absent or empty, and the database belongs to an owner (*M* set, or the legacy evidence above) | Refuse `missingStoredCredential`. |
 | 6 | *S* absent or empty | First run: mint a phrase, write it to secure storage, **then** set *M*. |
 | 7 | *S* present but not valid | Refuse `invalidStoredCredential`. |
@@ -156,11 +163,21 @@ only then, rewrite *S* in its canonical spelling if it differs. A refusal
 leaves *S* byte-for-byte as it was, including a canonical-spelling rewrite.
 The refusal message names the condition and the way out, never the credential.
 
+Swift's `SecureStorage` reports no failures, so the Swift engine reads every
+credential write back: a first-run write that does not stick fails boot
+without setting *M*, and a switch whose write does not stick removes its switch
+key and throws, keeping the current owner (a re-key's reset has run by then,
+so its relays are re-seeded, deduplicated, as after a stop before its
+credential write).
+
 ### While boot is refused
 
 `engine.ready` rejects with a `SyncInitError` (`type: "InitError"`, `kind` as
-above); `getError()` holds `{ type: "InitError", kind, message }`. The engine
-stays open for a recovery screen:
+above); `getError()` holds `{ type: "InitError", kind, message }`. Swift's
+`ready` cannot reject: it resolves, and the refusal is `SyncEngine.refusal`
+(`@Published`) / `getRefusal()`, one `EngineError` case per `kind`, with the
+message in `lastError`; a recovery call clears both. The engine stays open for
+a recovery screen:
 
 | Surface | Behaviour |
 | --- | --- |
@@ -205,8 +222,9 @@ replaces the database with it (as the TodoList web demo does) boots normally.
 
 ### Porting checklist
 
-For Swift (`Sources/SimplySync/Engine/SyncEngine.swift`, `loadIdentity`) and
-Kotlin (`apps/todolist/kotlin/.../SyncEngine.kt`, boot):
+For Swift (`Sources/SimplySync/Engine/SyncEngine.swift`, `resolveIdentity`;
+done, `IdentityBootTests.swift`) and Kotlin
+(`apps/todolist/kotlin/.../SyncEngine.kt`, boot):
 
 1. Fix the existing bug first: an invalid `externalAppOwner` currently falls
    through and can overwrite a valid stored credential. Row 1 refuses instead.
@@ -862,9 +880,9 @@ what the design guarantees; availability is what self-hosting is for.
   ([details](#my-recovery-phrase-leaks)).
 - A recovery credential boot cannot trust (unparseable, missing over an
   owned database, or naming another owner than the rows) is refused by the
-  TypeScript engine; see [Identity at boot](#identity-at-boot). **Swift and
-  Kotlin still fall through until ported:** they treat an unparseable stored
-  or external credential as absent, mint a new owner, overwrite the stored
-  value and keep the local rows, so the device silently splits from the
+  TypeScript and Swift engines; see [Identity at boot](#identity-at-boot).
+  **Kotlin still falls through until ported:** it treats an unparseable stored
+  or external credential as absent, mints a new owner, overwrites the stored
+  value and keeps the local rows, so the device silently splits from the
   owner's other devices. Restoring the original phrase with `restoreAppOwner`
   recovers the old owner there.

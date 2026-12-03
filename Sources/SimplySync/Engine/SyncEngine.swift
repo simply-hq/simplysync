@@ -18,8 +18,64 @@ public enum EngineError: Error, CustomStringConvertible {
     /// `importDatabase` refused; nothing was changed. The payload says why.
     case importRefused(String)
 
+    // Boot refused to adopt a credential (docs/local-first/sync.md, "Identity
+    // at boot"). Nothing was written to secure storage and no relay was
+    // contacted; the engine stays open for a recovery screen. `kind` is the
+    // cross-engine name, and `SyncEngine.refusal` publishes the case.
+
+    /// The stored recovery credential does not parse.
+    case invalidStoredCredential
+    /// No stored credential, but the database already belongs to an owner.
+    case missingStoredCredential
+    /// The credential is valid but names a different owner than the database's rows.
+    case credentialOwnerMismatch
+    /// `externalAppOwner` does not parse. Only the app can fix this.
+    case invalidExternalCredential
+
+    /// A recovery call while boot is refused under `externalAppOwner`: no
+    /// credential this engine stores can resolve it. Nothing was changed.
+    case ownerSuppliedByApp
+    /// The credential did not read back from secure storage after the write
+    /// (a locked Keychain fails silently). Nothing was changed.
+    case credentialNotSaved
+    /// Secure storage cannot be read right now (`SecureStorage.canReadItem`
+    /// is false): most often a Keychain still locked between a reboot and the
+    /// first unlock. Not a refusal (`kind` is nil): boot failed, nothing was
+    /// written, and `retryBoot()` tries again once the device is unlocked. A
+    /// recovery call throws it too, changing nothing.
+    case secureStorageUnavailable
+
+    /// The boot-refusal kind, spelled as in every engine
+    /// (`invalidStoredCredential`, `missingStoredCredential`,
+    /// `credentialOwnerMismatch`, `invalidExternalCredential`); nil for every
+    /// other error.
+    public var kind: String? {
+        switch self {
+        case .invalidStoredCredential: return "invalidStoredCredential"
+        case .missingStoredCredential: return "missingStoredCredential"
+        case .credentialOwnerMismatch: return "credentialOwnerMismatch"
+        case .invalidExternalCredential: return "invalidExternalCredential"
+        default: return nil
+        }
+    }
+
     public var description: String {
         switch self {
+        // Each refusal names the condition and the way out, never the credential.
+        case .invalidStoredCredential:
+            return "The saved recovery key can't be read. Nothing was changed. Enter the recovery key or phrase, or start a new one that keeps this device's data."
+        case .missingStoredCredential:
+            return "This device's data belongs to an owner whose recovery key is missing from secure storage. Nothing was changed. Enter the recovery key or phrase, or start a new one that keeps this device's data."
+        case .credentialOwnerMismatch:
+            return "The recovery key belongs to a different owner than this device's data. Nothing was changed. Enter the recovery key or phrase for this data, or start a new one that keeps it."
+        case .invalidExternalCredential:
+            return "The externalAppOwner credential is not a valid recovery key or phrase. Nothing was changed."
+        case .ownerSuppliedByApp:
+            return "This app supplies its own owner (externalAppOwner); supply the owner this data belongs to, or call rekeyAppOwner() to move the data to the supplied owner. Nothing was changed."
+        case .credentialNotSaved:
+            return "The recovery key could not be saved to secure storage. Nothing was changed."
+        case .secureStorageUnavailable:
+            return "Secure storage is locked or unavailable (unlock the device), so the recovery key can't be read. Nothing was changed."
         case .importRefused(let reason):
             return reason
         case .noBackup:
@@ -53,6 +109,17 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
     @Published public private(set) var syncState: SyncState = .initial
     /// The last engine error (init/query/sync), republished on the main thread.
     @Published public private(set) var lastError: String?
+    /// Set when boot refused the recovery credential (one of the four
+    /// `EngineError` cases with a `kind`), republished on the main thread.
+    /// While set, local reads work and writes, export and sync refuse; a
+    /// recovery call (`restoreAppOwner`, `rekeyAppOwner`, `resetAppOwner(force:)`,
+    /// `importDatabase`) clears it. `ready` never throws: read this after it.
+    @Published public private(set) var refusal: EngineError?
+    /// Set when boot failed without a refusal, republished on the main thread:
+    /// `EngineError.secureStorageUnavailable` while the Keychain is locked, or
+    /// a driver/schema error. Nothing works until `retryBoot()` succeeds; no
+    /// recovery screen is needed.
+    @Published public private(set) var bootFailure: Error?
 
     private let schema: Schema
     private let config: SyncEngineConfig
@@ -74,6 +141,11 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
     private var appOwnerValue: AppOwner?
     private var transports: [Transport]
     private var schemaReady = false
+    /// The lock-guarded `refusal`: what the engine itself branches on.
+    private var refusalValue: EngineError?
+    /// The lock-guarded `bootFailure`.
+    private var bootFailureValue: Error?
+    private var retryTask: Task<Void, Never>?
     private var currentSync: Task<Void, Never>?
     private var syncRequested = false
     private var syncStateValue: SyncState = .initial
@@ -147,63 +219,237 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
         }
     }
 
-    /// Resolves once the DB is open and the owner is loaded — the `engine.ready`
-    /// analog. `await engine.ready`.
+    /// Resolves once boot settles — the `engine.ready` analog. `await
+    /// engine.ready`. It never throws, unlike the TypeScript promise: when boot
+    /// refuses the recovery credential it still resolves, and `refusal` (or
+    /// `getRefusal()`) then holds the reason (docs/local-first/sync.md,
+    /// "Identity at boot"). It stays resolved after a recovery call. When boot
+    /// fails outright (`bootFailure`, e.g. a locked Keychain) it resolves too;
+    /// `retryBoot()` then plays the part of `ready` for each further attempt.
     public var ready: Void {
         get async { await bootTask.value }
     }
 
+    /// Why boot refused the recovery credential, or nil. The lock-backed read
+    /// of `refusal`, current on any thread right after `await ready`.
+    public func getRefusal() -> EngineError? { lock.withLock { refusalValue } }
+
+    /// Why boot failed without a refusal, or nil. The lock-backed read of
+    /// `bootFailure`, current on any thread right after `await ready`.
+    public func getBootFailure() -> Error? { lock.withLock { bootFailureValue } }
+
+    /// Run boot again after it failed without a refusal — typically once the
+    /// device is unlocked after `EngineError.secureStorageUnavailable`. Returns
+    /// when the attempt settles: booted, or refused (check `refusal`, as after
+    /// `ready`). Throws the failure when it fails again. A no-op when boot did
+    /// not fail; concurrent calls share one attempt. No relaunch is needed.
+    public func retryBoot() async throws {
+        await bootTask.value
+        let attempt: Task<Void, Never>? = lock.withLock {
+            guard bootFailureValue != nil else { return nil }
+            if let retryTask { return retryTask }
+            let task = Task { await self.boot() }
+            retryTask = task
+            return task
+        }
+        if let attempt {
+            await attempt.value
+            lock.withLock { if retryTask == attempt { retryTask = nil } }
+        }
+        if let failure = getBootFailure() { throw failure }
+    }
+
+    /// Recovery and owner calls act on a booted or refused engine only. Caller
+    /// holds no lock.
+    private func throwIfBootFailed() throws {
+        if let failure = getBootFailure() { throw failure }
+    }
+
+    /// A switch is about to read the credential (for its put-back) and write
+    /// it. Unreadable storage would read as "nothing to put back" and a failed
+    /// write could then delete the real one, so refuse first, before any
+    /// marker is written. Caller holds the lock.
+    private func requireReadableStorage(_ keys: [String]) throws {
+        for key in keys where !deps.secureStorage.canReadItem(key) {
+            throw EngineError.secureStorageUnavailable
+        }
+    }
+
     // MARK: - Boot
 
+    /// The first boot (`bootTask`) and each `retryBoot()` attempt. Nothing it
+    /// starts reads `bootTask`.
     private func boot() async {
         do {
-            let driver = try deps.makeDriver(config.name)
-            try loadIdentity()
-            lock.withLock {
+            // A retry reuses the connection the failed attempt opened.
+            let driver = try lock.withLock { store.driver } ?? deps.makeDriver(config.name)
+            // The identity decision reads the database (its owner marker), so
+            // the schema comes first. All of it runs in one hold of the lock:
+            // no query or write sees the database before boot has settled
+            // whose rows it holds.
+            let refused: EngineError? = try lock.withLock {
                 store.driver = driver
-                try? store.ensureSchema()
+                try store.ensureSchema()
+                // A fresh device id every boot, never persisted: a persisted id
+                // is cloned by device backups, and two clones stamping the same
+                // millis+counter mint one event id that relays dedupe, dropping
+                // an edit. The legacy `<name>:deviceId` item stays put for
+                // downgrades.
+                let device = Base64URL.encode(Crypto.randomBytes(8))
+                deviceId = device
+                clock = Clock(store: store, deviceId: device)
+                clock?.seedFromMeta()
+                do {
+                    adopt(try resolveIdentity())
+                } catch let refusal as EngineError where refusal.kind != nil {
+                    // Local rows stay readable for a recovery screen; nothing
+                    // is replayed, written or synced until a recovery call.
+                    refusalValue = refusal
+                    cache.schemaReady = true
+                    cache.refreshAll()
+                    return refusal
+                }
                 cache.schemaReady = true
                 schemaReady = true
-                clock?.seedFromMeta()
+                return nil
+            }
+            let failed = lock.withLock { () -> Bool in
+                defer { bootFailureValue = nil }
+                return bootFailureValue != nil
+            }
+            if failed { publishOnMain { [weak self] in self?.bootFailure = nil; self?.lastError = nil } }
+            if let refused {
+                publishOnMain { [weak self] in self?.refusal = refused }
+                setError(refused.description)
+                return
             }
             _ = await replayDeferredAtBoot()
             lock.withLock { cache.refreshAll() }
-            if !transports.isEmpty {
-                Task { await self.sync() }
-                startPolling()
-                // Finish a re-key's close that a crash or an unreachable relay
-                // left pending. (This engine has no explicit-only sync mode.)
-                Task { await self.finishPreviousOwnerClose() }
-            }
+            startBackground()
         } catch {
+            lock.withLock { bootFailureValue = error }
+            publishOnMain { [weak self] in self?.bootFailure = error }
             setError(describe(error))
         }
     }
 
-    private func loadIdentity() throws {
-        var secret = config.externalAppOwner?.recoveryKey ?? deps.secureStorage.getItem(mnemonicKey)
-        if secret == nil || (try? IdentityDeriver.derive(from: secret!)) == nil {
-            // A new owner gets the human format (parity with the TS engine): a
-            // phrase is what a user can actually write down. `sf1_` keys stay
-            // readable forever for everyone who already holds one.
-            let fresh = BIP39.createMnemonic()
-            deps.secureStorage.setItem(mnemonicKey, fresh)
-            secret = fresh
+    /// The first sync, polling, and a pending re-key's close. A refused boot
+    /// skips them until a recovery call adopts an owner. Never reads `bootTask`:
+    /// boot itself calls this.
+    private func startBackground() {
+        guard !lock.withLock({ transports }).isEmpty else { return }
+        Task { await self.sync() }
+        startPolling()
+        // Finish a re-key's close that a crash or an unreachable relay left
+        // pending. (This engine has no explicit-only sync mode.)
+        Task { await self.finishPreviousOwnerClose() }
+    }
+
+    /// The boot decision table (docs/local-first/sync.md, "Identity at boot"),
+    /// rows in order. Every refusal throws before anything is written to
+    /// secure storage. (Row 4, "reading secure storage throws": Swift's
+    /// `SecureStorage.getItem` cannot throw, so on its own an unreadable item
+    /// would be an absent one; `canReadItem` tells them apart, and an
+    /// unreadable store fails boot with `.secureStorageUnavailable`.) Caller
+    /// holds the lock.
+    private func resolveIdentity() throws -> Identity {
+        let marker = store.ownerMarker()
+        if let external = config.externalAppOwner {
+            // Never fall through to secure storage: the app owns this credential.
+            guard let identity = try? IdentityDeriver.derive(from: external.recoveryKey) else {
+                throw EngineError.invalidExternalCredential
+            }
+            if let owner = marker.owner, owner != identity.ownerId {
+                throw EngineError.credentialOwnerMismatch
+            }
+            store.setOwnerMarker(identity.ownerId)
+            return identity
         }
-        let derived = try IdentityDeriver.derive(from: secret!)
-        // A fresh device id every boot, never persisted: a persisted id is
-        // cloned by device backups, and two clones stamping the same
-        // millis+counter mint one event id that relays dedupe, dropping an
-        // edit. The legacy `<name>:deviceId` item stays put for downgrades.
-        let device = Base64URL.encode(Crypto.randomBytes(8))
-        lock.withLock {
-            self.identity = derived
-            self.deviceId = device
-            self.clock = Clock(store: store, deviceId: device)
-            self.appOwnerValue = AppOwner(
-                id: derived.ownerId, recoveryKey: derived.recoveryKey,
-                writeKey: derived.relayAuth, mnemonic: derived.mnemonic)
+        let read = deps.secureStorage.getItem(mnemonicKey)
+        guard let stored = read, !stored.isEmpty else {
+            // Row 4: a store that cannot be read is not one that holds nothing.
+            if !deps.secureStorage.canReadItem(mnemonicKey) {
+                throw EngineError.secureStorageUnavailable
+            }
+            if marker.owner != nil || store.holdsOwnerData() {
+                throw EngineError.missingStoredCredential
+            }
+            // First run. A new owner gets the human format (parity with the TS
+            // engine): a phrase is what a user can actually write down. The
+            // credential goes first: a stop before the marker boots it over an
+            // empty, unmarked database, which adopts it.
+            let fresh = try IdentityDeriver.derive(from: BIP39.createMnemonic())
+            guard saveCredential(fresh.recoveryKey) else { throw EngineError.credentialNotSaved }
+            store.setOwnerMarker(fresh.ownerId)
+            return fresh
         }
+        guard let identity = try? IdentityDeriver.derive(from: stored) else {
+            throw EngineError.invalidStoredCredential
+        }
+        if marker.owner != identity.ownerId {
+            if marker.replacing == identity.ownerId {
+                // Restore, reset or import stopped after saving the credential
+                // and before replacing the rows. The user confirmed that
+                // replacement; finish it rather than run the new owner over the
+                // old owner's rows and delivery state. An interrupted import is
+                // re-run by the user.
+                try store.replaceWithEmpty(identity.ownerId)
+            } else if marker.rekeying == identity.ownerId {
+                // A re-key stopped after saving the credential. Its reset
+                // already ran; repeat it to drop anything written around the stop.
+                try store.resetOwnerSyncState()
+            } else if marker.owner != nil {
+                throw EngineError.credentialOwnerMismatch
+            }
+        }
+        store.setOwnerMarker(identity.ownerId)
+        // Persist the protocol-normalized spelling so every later boot sees one
+        // canonical value. Only after adopting: a refusal leaves it as it was.
+        if stored != identity.recoveryKey {
+            deps.secureStorage.setItem(mnemonicKey, identity.recoveryKey)
+        }
+        return identity
+    }
+
+    /// Caller holds the lock.
+    private func adopt(_ next: Identity) {
+        identity = next
+        appOwnerValue = AppOwner(
+            id: next.ownerId, recoveryKey: next.recoveryKey,
+            writeKey: next.relayAuth, mnemonic: next.mnemonic)
+    }
+
+    /// Write the recovery credential and read it back: `SecureStorage` reports
+    /// no failures (a locked Keychain fails silently). A write that did not
+    /// stick is undone as far as possible, so the caller can drop its switch
+    /// marker and report that nothing changed. Caller holds the lock.
+    private func saveCredential(_ value: String) -> Bool {
+        let storage = deps.secureStorage
+        let previous = storage.getItem(mnemonicKey)
+        storage.setItem(mnemonicKey, value)
+        if storage.getItem(mnemonicKey) == value { return true }
+        if let previous { storage.setItem(mnemonicKey, previous) } else { storage.removeItem(mnemonicKey) }
+        return false
+    }
+
+    /// A recovery call adopted an owner on a refused engine: finish the boot it
+    /// skipped (deferred replay, first sync, polling) and clear the refusal.
+    /// Never reads `bootTask`.
+    private func leaveRefusal() async {
+        let wasRefused: Bool = lock.withLock {
+            guard refusalValue != nil else { return false }
+            refusalValue = nil
+            schemaReady = true
+            return true
+        }
+        guard wasRefused else { return }
+        publishOnMain { [weak self] in
+            self?.refusal = nil
+            self?.lastError = nil
+        }
+        _ = await replayDeferredAtBoot()
+        lock.withLock { cache.refreshAll() }
+        startBackground()
     }
 
     // MARK: - Owner
@@ -223,8 +469,34 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
     /// Restore an owner from its recovery key or phrase. By default refuses to
     /// wipe local data unless the relay confirms the owner has data; pass
     /// `force: true` to switch to a new/empty owner intentionally.
+    ///
+    /// While boot is refused (`refusal`), the phrase of the owner the database
+    /// belongs to is adopted without wiping or contacting a relay; any other
+    /// phrase is restored as above. Throws `EngineError.ownerSuppliedByApp`
+    /// under `externalAppOwner` while refused.
     public func restoreAppOwner(_ recoveryKey: String, force: Bool = false) async throws {
+        await bootTask.value
+        try throwIfBootFailed()
         let restored = try IdentityDeriver.derive(from: recoveryKey)
+        if lock.withLock({ refusalValue != nil }) {
+            if config.externalAppOwner != nil { throw EngineError.ownerSuppliedByApp }
+            // The credential of the owner whose rows the database holds:
+            // nothing to wipe or verify. Its outbox, cursors and delivery state
+            // are that owner's, so sync simply resumes.
+            let adopted: Bool = try lock.withLock {
+                guard restored.ownerId == store.ownerMarker().owner else { return false }
+                try requireReadableStorage([mnemonicKey])
+                guard saveCredential(restored.recoveryKey) else { throw EngineError.credentialNotSaved }
+                store.setOwnerMarker(restored.ownerId)
+                adopt(restored)
+                return true
+            }
+            if adopted {
+                await leaveRefusal()
+                deps.reloadApp?()
+                return
+            }
+        }
         if !force {
             let bases = lock.withLock { transports.map { Self.normalizeBase($0.url) } }
             var hasBackup = false
@@ -246,7 +518,8 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
             }
             if !hasBackup { throw retired ? EngineError.ownerClosed : EngineError.noBackup }
         }
-        switchOwner(recoveryKey: restored.recoveryKey, identity: restored)
+        try switchOwner(restored)
+        await leaveRefusal()
         if !lock.withLock({ transports }).isEmpty { Task { await self.sync() } }
         deps.reloadApp?()
     }
@@ -259,8 +532,20 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
     /// copy, throwing `EngineError.resetUnsafe` with the condition that failed so
     /// the app can offer the right next step (wait for sync, or export a backup).
     /// Pass `force: true` once the user has confirmed.
+    ///
+    /// While boot is refused it needs `force` (no relay can be asked about data
+    /// without an identity), and throws `EngineError.ownerSuppliedByApp` under
+    /// `externalAppOwner`.
     public func resetAppOwner(force: Bool = false) async throws {
+        await bootTask.value
+        try throwIfBootFailed()
+        let refused = lock.withLock { refusalValue != nil }
+        if refused, config.externalAppOwner != nil { throw EngineError.ownerSuppliedByApp }
         if !force {
+            if refused {
+                throw EngineError.resetUnsafe(
+                    "This device's data can't be confirmed as backed up while boot refuses its recovery key. Back up your data first. Nothing was changed.")
+            }
             let pending = lock.withLock { pendingOutboxCount() }
             if pending > 0 {
                 throw EngineError.resetUnsafe(
@@ -282,10 +567,8 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
                     "No sync relay holds a copy of this data yet. Back up your data first. Nothing was changed.")
             }
         }
-        let key = BIP39.createMnemonic()
-        if let derived = try? IdentityDeriver.derive(from: key) {
-            switchOwner(recoveryKey: key, identity: derived)
-        }
+        try switchOwner(IdentityDeriver.derive(from: BIP39.createMnemonic()))
+        await leaveRefusal()
         deps.reloadApp?()
     }
 
@@ -312,14 +595,22 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
     /// Throws `EngineError.rekeyRefused`, changing nothing, when
     /// `externalAppOwner` supplies the identity, when the key is invalid or is
     /// the current one, or when an earlier re-key's close is still pending.
+    ///
+    /// While boot is refused (`refusal`) this is "start a new owner and keep
+    /// this device's data": the rows move to the new owner as above, but the
+    /// old credential is gone, so nothing is closed (`closed` is `[]`) whatever
+    /// `closeOldOwner` says, and `previousOwnerId` is the owner the rows
+    /// belonged to (nil on a database from before owner markers). The
+    /// credential of that owner is refused (restore it instead). Under
+    /// `externalAppOwner`, and only after a `credentialOwnerMismatch` refusal,
+    /// it moves the rows to the owner the app supplies.
     @discardableResult
     public func rekeyAppOwner(recoveryKey: String? = nil,
                               closeOldOwner: Bool = true) async throws -> RekeyResult {
         await bootTask.value
-        if config.externalAppOwner != nil {
-            // The next boot would read the app's credential, not the one stored here.
-            throw EngineError.rekeyRefused(
-                "This app supplies its own owner (externalAppOwner); re-key it there. Nothing was changed.")
+        try throwIfBootFailed()
+        if let external = config.externalAppOwner {
+            return try await moveRowsToExternalOwner(external, recoveryKey: recoveryKey)
         }
         let next: Identity
         if let recoveryKey {
@@ -332,27 +623,39 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
         }
         // Secure storage and SQLite cannot share a transaction, so this order is
         // what makes every crash point boot consistently (docs/local-first/
-        // sync.md, "Re-keying"):
+        // sync.md, "Re-keying" and "Owner switches and their crash windows"):
         //   1. retiring credential stored -> boots as the old owner; it names
         //      the current owner, so closePreviousAppOwner drops it.
-        //   2. delivery state reset       -> boots as the old owner with every
-        //      relay re-seeded under it (deduped). The re-key did not happen.
+        //   2. `owner:rekeying` + delivery state reset -> boots as the old
+        //      owner with every relay re-seeded under it (deduped). The re-key
+        //      did not happen.
         //   3. new credential stored      -> boots as the new owner on a reset
-        //      database: backfill re-seeds it, then the pending close runs.
-        // The Keychain API is synchronous, so all three run inside one hold of
+        //      database (the marker tells boot this is an interrupted re-key,
+        //      not a swapped credential): backfill re-seeds it, then the
+        //      pending close runs.
+        // From a refused boot there is no old credential: steps 2 and 3 only.
+        // The Keychain API is synchronous, so all of it runs inside one hold of
         // the engine lock: no pass can seal, push or record delivery between
-        // them, which the TypeScript engine needs a null identity and a second
-        // reset to guarantee. Passes already awaiting the network compare their
-        // snapshot owner under the lock before writing anything.
-        let (previous, owner): (Identity, AppOwner) = try lock.withLock {
-            guard let previous = identity, store.driver != nil else {
+        // the steps, which the TypeScript engine needs a null identity and a
+        // second reset to guarantee. Passes already awaiting the network
+        // compare their snapshot owner and generation under the lock before
+        // writing anything.
+        let (previousOwnerId, owner, closing): (String?, AppOwner, Bool) = try lock.withLock {
+            let previous = identity
+            let refused = refusalValue != nil
+            guard store.driver != nil, previous != nil || refused else {
                 throw EngineError.identityNotReady
             }
-            if next.ownerId == previous.ownerId {
-                throw EngineError.rekeyRefused(
-                    "That is the current recovery key or phrase. Nothing was changed.")
+            let previousOwnerId = previous?.ownerId ?? store.ownerMarker().owner
+            if next.ownerId == previousOwnerId {
+                throw EngineError.rekeyRefused(refused
+                    ? "That recovery key or phrase belongs to this data; restore it with restoreAppOwner() instead. Nothing was changed."
+                    : "That is the current recovery key or phrase. Nothing was changed.")
             }
-            if closeOldOwner {
+            let closing = previous != nil && closeOldOwner
+            // An unreadable retiring slot would read as empty and be overwritten.
+            try requireReadableStorage(closing ? [mnemonicKey, retiringKey] : [mnemonicKey])
+            if let previous, closing {
                 // One slot: overwriting it would leave the earlier leaked owner open.
                 if let pending = retiringIdentity(), pending.ownerId != previous.ownerId {
                     throw EngineError.rekeyRefused(
@@ -361,25 +664,67 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
                 deps.secureStorage.setItem(retiringKey, previous.recoveryKey)
             }
             do {
+                try store.markOwnerSwitch(Store.ownerRekeyingKey, next.ownerId)
                 try store.resetOwnerSyncState()
             } catch {
-                if closeOldOwner { deps.secureStorage.removeItem(retiringKey) }
+                store.clearOwnerSwitch()
+                if closing { deps.secureStorage.removeItem(retiringKey) }
                 throw error
             }
-            deps.secureStorage.setItem(mnemonicKey, next.recoveryKey)
-            identity = next
-            appOwnerValue = AppOwner(
-                id: next.ownerId, recoveryKey: next.recoveryKey,
-                writeKey: next.relayAuth, mnemonic: next.mnemonic)
-            return (previous, appOwnerValue!)
+            guard saveCredential(next.recoveryKey) else {
+                // Crash point 2 reached without a crash: this owner stays, its
+                // relays get re-seeded. A pass already in flight must not record
+                // delivery onto the reset outbox, hence the generation.
+                store.clearOwnerSwitch()
+                ownerGeneration += 1
+                if closing { deps.secureStorage.removeItem(retiringKey) }
+                throw EngineError.rekeyRefused(
+                    "The new recovery key could not be saved to secure storage. This device keeps its current recovery key.")
+            }
+            store.setOwnerMarker(next.ownerId)
+            adopt(next)
+            return (previousOwnerId, appOwnerValue!, closing)
         }
+        await leaveRefusal()
         var closed: [OwnerCloseResult] = []
-        if closeOldOwner {
+        if closing {
             closed = await closePreviousAppOwner()
         } else if !lock.withLock({ transports }).isEmpty {
             Task { await self.sync() }
         }
-        return RekeyResult(owner: owner, previousOwnerId: previous.ownerId, closed: closed)
+        return RekeyResult(owner: owner, previousOwnerId: previousOwnerId, closed: closed)
+    }
+
+    /// `rekeyAppOwner` under `externalAppOwner`. The next boot reads the app's
+    /// credential, not one stored here, so the one re-key that works is moving
+    /// rows refused for `credentialOwnerMismatch` to the owner the app supplies.
+    private func moveRowsToExternalOwner(_ external: AppOwner, recoveryKey: String?) async throws -> RekeyResult {
+        guard case .credentialOwnerMismatch? = getRefusal(),
+              let supplied = try? IdentityDeriver.derive(from: external.recoveryKey) else {
+            throw EngineError.rekeyRefused(
+                "This app supplies its own owner (externalAppOwner); re-key it there. Nothing was changed.")
+        }
+        if let recoveryKey {
+            guard let named = try? IdentityDeriver.derive(from: recoveryKey) else {
+                throw EngineError.rekeyRefused("Invalid recovery key or phrase.")
+            }
+            guard named.ownerId == supplied.ownerId else {
+                throw EngineError.rekeyRefused(
+                    "Under externalAppOwner the data can only move to the owner the app supplies. Nothing was changed.")
+            }
+        }
+        // No credential write, so no crash window: a stop before the marker
+        // boots refused again, and this call can simply be repeated.
+        let (previousOwnerId, owner): (String?, AppOwner) = try lock.withLock {
+            let previousOwnerId = store.ownerMarker().owner
+            try store.resetOwnerSyncState()
+            store.setOwnerMarker(supplied.ownerId)
+            adopt(supplied)
+            ownerGeneration += 1
+            return (previousOwnerId, appOwnerValue!)
+        }
+        await leaveRefusal()
+        return RekeyResult(owner: owner, previousOwnerId: previousOwnerId, closed: [])
     }
 
     /// Finish closing the owner an earlier `rekeyAppOwner` moved away from:
@@ -503,16 +848,23 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
         backfillOutboxForNewRelay(base: base)
     }
 
-    private func switchOwner(recoveryKey: String, identity: Identity) {
-        lock.withLock {
-            deps.secureStorage.setItem(mnemonicKey, recoveryKey)
-            store.wipeLocalData()
-            store.setMeta("legacyImported", "3")
-            self.identity = identity
+    /// Restore or reset: persist the credential, empty the database, adopt.
+    /// The `owner:replacing` marker lets a boot after a stop between the
+    /// credential write and the wipe finish the wipe. Under `externalAppOwner`
+    /// the next boot reads the app's credential, not this one, so the emptied
+    /// database is left unmarked for that boot to claim.
+    private func switchOwner(_ next: Identity) throws {
+        try lock.withLock {
+            let external = config.externalAppOwner != nil
+            try requireReadableStorage([mnemonicKey])
+            if !external { try store.markOwnerSwitch(Store.ownerReplacingKey, next.ownerId) }
+            guard saveCredential(next.recoveryKey) else {
+                store.clearOwnerSwitch()
+                throw EngineError.credentialNotSaved
+            }
+            try store.replaceWithEmpty(external ? nil : next.ownerId)
+            adopt(next)
             ownerGeneration += 1
-            self.appOwnerValue = AppOwner(
-                id: identity.ownerId, recoveryKey: identity.recoveryKey,
-                writeKey: identity.relayAuth, mnemonic: identity.mnemonic)
             clock?.seedFromMeta()
             cache.refreshAll()
         }
@@ -530,9 +882,14 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
     /// restoring needs nothing new. A non-empty `passphrase` protects it with a
     /// separate secret instead (PBKDF2-SHA256, 600,000 iterations), one that
     /// survives losing the recovery key.
+    ///
+    /// Throws the refusal while boot is refused: a snapshot carries the
+    /// owner's credential, and there is none.
     public func exportDatabase(passphrase: String? = nil) async throws -> EncryptedEnvelopeV1 {
         await bootTask.value
+        try throwIfBootFailed()
         let (owner, json): (AppOwner, String) = try lock.withLock {
+            if let refusalValue { throw refusalValue }
             guard let owner = appOwnerValue else { throw EngineError.identityNotReady }
             let data = try store.exportSnapshot()
             var body: [String: JSONValue] = [
@@ -578,9 +935,13 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
     ///
     /// Under `externalAppOwner` the app owns the credential, so only a backup of
     /// that same owner imports, and secure storage is left alone.
+    ///
+    /// Works while boot is refused (pass the file's secret explicitly) and
+    /// clears the refusal.
     public func importDatabase(_ envelope: EncryptedEnvelopeV1, recoveryKey: String? = nil,
                                passphrase: String? = nil) async throws {
         await bootTask.value
+        try throwIfBootFailed()
         guard envelope.isValid else { throw SnapshotCryptoError.invalidEnvelope }
         let json: String
         if envelope.keying == "passphrase" {
@@ -602,10 +963,10 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
             json = try SnapshotCrypto.decryptStringWithKey(
                 SnapshotCrypto.deriveBackupKey(from: derived.recoveryKey), envelope)
         }
-        try restoreSnapshot(DbSnapshot(json: json))
+        try await restoreSnapshot(DbSnapshot(json: json))
     }
 
-    private func restoreSnapshot(_ snapshot: DbSnapshot) throws {
+    private func restoreSnapshot(_ snapshot: DbSnapshot) async throws {
         let invalid = EngineError.importRefused("Backup contains an invalid recovery key or phrase.")
         guard let secret = snapshot.recoveryKey ?? snapshot.mnemonic,
               let derived = try? IdentityDeriver.derive(from: secret) else { throw invalid }
@@ -625,62 +986,57 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
         // the engine lock: no write or sync pass interleaves with it.
         try lock.withLock {
             guard store.driver != nil else { throw EngineError.databaseNotReady }
-            if config.externalAppOwner == nil {
-                try replaceCredentialThenDatabase(derived.recoveryKey, snapshot)
-            } else {
+            if let external = config.externalAppOwner {
                 // The next boot reads the app's credential, not secure storage:
-                // any other owner would boot over these rows and re-seed them
-                // to its own relays.
-                guard derived.ownerId == identity?.ownerId else {
+                // any other owner's rows would be refused there.
+                guard derived.ownerId == (try? IdentityDeriver.derive(from: external.recoveryKey))?.ownerId else {
                     throw EngineError.importRefused(
                         "This app supplies its own owner (externalAppOwner); only a backup of that owner can be imported. Nothing was changed.")
                 }
-                try store.importSnapshot(snapshot)
+                try store.importSnapshot(snapshot, ownerId: derived.ownerId)
+            } else {
+                try replaceCredentialThenDatabase(derived, snapshot)
             }
             // The clock reseeds from the restored mark, but never below this
             // session's: its device id is unchanged, so a lower mark could mint
             // an event id it already pushed, which relays would dedupe away.
             let previousMark = clock.map { HLC.make(deviceId: $0.deviceId, millis: $0.time, counter: $0.counter) }
-            identity = derived
-            appOwnerValue = AppOwner(
-                id: derived.ownerId, recoveryKey: derived.recoveryKey,
-                writeKey: derived.relayAuth, mnemonic: derived.mnemonic)
+            adopt(derived)
             ownerGeneration += 1
             clock?.seedFromMeta()
             if let previousMark { clock?.observe(previousMark) }
             cache.refreshAll()
         }
+        await leaveRefusal()
         if !lock.withLock({ transports }).isEmpty { Task { await self.sync() } }
         deps.reloadApp?()
     }
 
     /// Credential first, then the database, with the credential put back if
-    /// the replacement fails. A crash between the two still boots the backup's
-    /// owner over the previous rows until the import is re-run; the reverse
-    /// order would boot the previous owner over the imported rows and, with no
-    /// `push:`/`backfill:` state, re-seed them to that owner's relays. Caller
-    /// holds the lock.
-    private func replaceCredentialThenDatabase(_ recoveryKey: String, _ snapshot: DbSnapshot) throws {
+    /// the replacement fails. The `owner:replacing` marker, written first,
+    /// makes a boot after a stop between the two empty the database for the
+    /// backup's owner (re-running the import completes it) instead of running
+    /// that owner over the previous rows; the reverse order would boot the
+    /// previous owner over the imported rows and, with no `push:`/`backfill:`
+    /// state, re-seed them to that owner's relays. Caller holds the lock.
+    private func replaceCredentialThenDatabase(_ derived: Identity, _ snapshot: DbSnapshot) throws {
         let storage = deps.secureStorage
+        try requireReadableStorage([mnemonicKey])
         let previous = storage.getItem(mnemonicKey)
-        func putBack() -> Bool {
-            if let previous { storage.setItem(mnemonicKey, previous) } else { storage.removeItem(mnemonicKey) }
-            return storage.getItem(mnemonicKey) == previous
-        }
-        // `SecureStorage` reports no failures (a locked Keychain fails
-        // silently), so each write is read back.
-        storage.setItem(mnemonicKey, recoveryKey)
-        guard storage.getItem(mnemonicKey) == recoveryKey else {
-            _ = putBack()
+        try store.markOwnerSwitch(Store.ownerReplacingKey, derived.ownerId)
+        guard saveCredential(derived.recoveryKey) else {
+            store.clearOwnerSwitch()
             throw EngineError.importRefused("The recovery key could not be saved to secure storage. Nothing was changed.")
         }
         do {
-            try store.importSnapshot(snapshot)
+            try store.importSnapshot(snapshot, ownerId: derived.ownerId)
         } catch {
-            guard putBack() else {
+            if let previous { storage.setItem(mnemonicKey, previous) } else { storage.removeItem(mnemonicKey) }
+            guard storage.getItem(mnemonicKey) == previous else {
                 throw EngineError.importRefused(
                     "Snapshot restore failed and the previous recovery credential could not be restored (restore error: \(describe(error))).")
             }
+            store.clearOwnerSwitch()
             throw error
         }
     }
@@ -768,6 +1124,14 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
     }
 
     fileprivate enum Mode { case insert, update, upsert, delete, restore }
+
+    /// Why a write cannot run now: boot refused the credential, or has not
+    /// settled it yet (the driver is open before the identity is). Caller
+    /// holds the lock.
+    private func writeBlocked() -> String? {
+        if let refusalValue { return refusalValue.description }
+        return schemaReady ? nil : "Database not ready."
+    }
 
     private struct PreparedRow {
         let table: String
@@ -894,6 +1258,7 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
                         expectedUpdatedAt: String? = nil,
                         expectedDeleted: Bool = false) -> MutationResult {
         let outcome: MutationResult = lock.withLock {
+            if let blocked = writeBlocked() { return .failure(message: blocked) }
             guard let driver = store.driver else { return .failure(message: "Database not ready.") }
             let (prepared, error) = prepareRow(
                 table, values, mode: mode, expectedUpdatedAt: expectedUpdatedAt,
@@ -985,6 +1350,7 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
         cancelWhenTaskCancelled: Bool = false
     ) -> BatchResult {
         let outcome: BatchResult = lock.withLock {
+            if let blocked = writeBlocked() { return .failure(message: blocked) }
             guard let driver = store.driver else { return .failure(message: "Database not ready.") }
             var prepared: [PreparedRow] = []
             for spec in specs {
@@ -1040,11 +1406,12 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
     /// Reclaim tombstones only for a database that has never used a relay.
     /// Durable relay history keeps this disabled after transports are detached:
     /// without a cross-device deletion watermark, a long-offline peer could
-    /// otherwise resurrect the row.
+    /// otherwise resurrect the row. A refused boot purges nothing: the rows may
+    /// be restored under their owner, whose peers can still resurrect them.
     @discardableResult
     public func purgeDeleted(olderThanMs: Int64 = 30 * 24 * 60 * 60 * 1000) -> Int {
         lock.withLock {
-            if !transports.isEmpty || store.hasRelayHistory() { return 0 }
+            if !schemaReady || !transports.isEmpty || store.hasRelayHistory() { return 0 }
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
             return store.purgeDeleted(olderThanMs: olderThanMs, nowMs: nowMs, requirePushed: false)
         }
@@ -1113,7 +1480,8 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
     /// Push the outbox, then pull + apply remote events. Concurrent callers
     /// coalesce onto the in-flight run; a request that arrives mid-run schedules
     /// one more cycle, so a write made just before `await engine.sync()` is always
-    /// pushed before the call resolves.
+    /// pushed before the call resolves. While boot is refused it resolves
+    /// without contacting any relay.
     public func sync() async {
         let task: Task<Void, Never> = lock.withLock {
             syncRequested = true
@@ -1141,6 +1509,9 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
     }
 
     private func runSync() async {
+        // A refused or failed boot replays nothing and contacts no relay until
+        // recovery or a successful retry.
+        if !lock.withLock({ schemaReady }) { return }
         let replayed = await Task.detached(priority: .utility) { [self] in
             lock.withLock {
                 var changed = replayEligibleOpaquePage()

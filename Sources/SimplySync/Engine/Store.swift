@@ -93,13 +93,83 @@ final class Store {
     /// full local wipe drops it.
     static let relayHistoryKey = "relay:history"
     private static let relayHistoryWhere =
-        "key glob 'push:*' or key glob 'cursor:*' or key glob 'backfill:*' or key = '\(relayHistoryKey)'"
+        "key glob 'push:*' or key glob 'cursor:*' or key glob 'backfill:*' or key glob 'epoch:*' "
+            + "or key = '\(relayHistoryKey)'"
 
     func hasRelayHistory() -> Bool {
         guard let rows = try? driver?.select(
             "select 1 from \"\(Self.metaTable)\" where \(Self.relayHistoryWhere) limit 1")
         else { return false }
         return !rows.isEmpty
+    }
+
+    // MARK: - Owner marker
+
+    // Which owner's rows this database holds, and an owner switch in flight
+    // (docs/local-first/sync.md, "Identity at boot"): an on-disk contract
+    // shared with the TypeScript and Kotlin engines. Boot compares the marker
+    // with the credential it is about to use, so a lost, corrupted or swapped
+    // credential cannot silently adopt another owner's rows. The switch keys
+    // name the owner a credential write is moving to, written before that
+    // write: secure storage and SQLite cannot share a transaction, and these
+    // let boot tell an interrupted switch from a credential swapped underneath
+    // the rows. Device-local: never exported, ignored on import.
+    static let ownerKey = "owner:id"
+    static let ownerReplacingKey = "owner:replacing"
+    static let ownerRekeyingKey = "owner:rekeying"
+
+    func ownerMarker() -> (owner: String?, replacing: String?, rekeying: String?) {
+        (getMeta(Self.ownerKey), getMeta(Self.ownerReplacingKey), getMeta(Self.ownerRekeyingKey))
+    }
+
+    func clearOwnerSwitch() {
+        try? driver?.exec(
+            "delete from \"\(Self.metaTable)\" where key in (?, ?)",
+            [.text(Self.ownerReplacingKey), .text(Self.ownerRekeyingKey)])
+    }
+
+    /// No transaction needed: a stop between the two leaves a switch key
+    /// beside a marker that already matches, which the next boot clears.
+    func setOwnerMarker(_ ownerId: String) {
+        setMeta(Self.ownerKey, ownerId)
+        clearOwnerSwitch()
+    }
+
+    /// One switch at a time: a key left by an earlier, abandoned switch to the
+    /// same owner must not decide how boot finishes this one (`replacing`
+    /// empties the database, `rekeying` keeps every row).
+    func markOwnerSwitch(_ key: String, _ ownerId: String) throws {
+        guard let driver else { throw EngineError.databaseNotReady }
+        try driver.transaction {
+            try driver.exec(
+                "delete from \"\(Self.metaTable)\" where key in (?, ?)",
+                [.text(Self.ownerReplacingKey), .text(Self.ownerRekeyingKey)])
+            try driver.exec(
+                "insert or replace into \"\(Self.metaTable)\" (key, value) values (?, ?)",
+                [.text(key), .text(ownerId)])
+        }
+    }
+
+    /// Evidence that a database without a marker (written before markers
+    /// existed) already belonged to an owner: app rows, or relay history.
+    func holdsOwnerData() -> Bool {
+        guard let driver else { return false }
+        return hasRelayHistory() || schema.tableNames.contains { table in
+            !((try? driver.select("select 1 from \"\(table)\" limit 1")) ?? []).isEmpty
+        }
+    }
+
+    /// Drop every row and all sync state in one transaction. `ownerId` (when
+    /// given) becomes the marker, so the empty database is claimed atomically.
+    /// As after any replacement, an app's one-time legacy import must not run
+    /// again.
+    func replaceWithEmpty(_ ownerId: String?) throws {
+        guard let driver else { throw EngineError.databaseNotReady }
+        try driver.transaction {
+            wipeLocalData()
+            setMeta("legacyImported", "3")
+            if let ownerId { setMeta(Self.ownerKey, ownerId) }
+        }
     }
 
     func deferRemoteEvent(eventId: String, payloadJson: String,
@@ -389,9 +459,11 @@ final class Store {
     /// delivered, and the outbox is not in the file: carrying them would make
     /// the importer skip re-seeding rows the exporter never sent. The re-key
     /// carry marker is likewise about this device's deferred table, which a
-    /// snapshot does not carry either.
+    /// snapshot does not carry either, and the `owner:` keys are about this
+    /// database: the importer sets its own.
     static func isPortableMetaKey(_ key: String) -> Bool {
         !key.hasPrefix("push:") && !key.hasPrefix("backfill:") && key != carryDeferredKey
+            && !key.hasPrefix("owner:")
     }
 
     /// Every row of every schema table (tombstones and system columns
@@ -441,8 +513,9 @@ final class Store {
     /// verbatim (its `updatedAt` HLC kept, unknown columns dropped), then the
     /// portable metadata. The outbox, seen set and deferred events start empty
     /// and no relay has `push:`/`backfill:` state, so the next pass re-seeds
-    /// every relay from these rows. Identity is the caller's.
-    func importSnapshot(_ snapshot: DbSnapshot) throws {
+    /// every relay from these rows. The database is marked as `ownerId`'s in
+    /// the same transaction; the credential is the caller's.
+    func importSnapshot(_ snapshot: DbSnapshot, ownerId: String) throws {
         guard let driver else { throw EngineError.databaseNotReady }
         try driver.transaction {
             for table in schema.tableNames + [Self.outboxTable, Self.seenTable, Self.deferredTable, Self.metaTable] {
@@ -459,6 +532,7 @@ final class Store {
             // import must not run again over restored data.
             var meta = snapshot.meta.filter { Self.isPortableMetaKey($0.key) }
             meta["legacyImported"] = "3"
+            meta[Self.ownerKey] = ownerId
             for (key, value) in meta {
                 try driver.exec(
                     "insert or replace into \"\(Self.metaTable)\" (key, value) values (?, ?)",
