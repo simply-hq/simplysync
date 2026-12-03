@@ -65,6 +65,7 @@ This is the state of `main`; "No" means the API does not exist in that engine.
 | Feature | TypeScript | Swift | Kotlin |
 | --- | --- | --- | --- |
 | Mint / accept a BIP39 phrase | 12 words / 12–24 | 12 words / 12–24 | 12 words / 12–24 |
+| Refuse an untrusted credential at boot ([Identity at boot](./sync.md#identity-at-boot)) | Yes (`SyncInitError`, `owner:id` marker) | No: an invalid stored or external credential is treated as absent and a new owner is minted | No: as Swift |
 | Queries | Typed Kysely builder | Raw SQL | Raw SQL |
 | Reactive queries | React hooks (`useQuery`, `useQueries`) | `LiveQuery` (SwiftUI) | `StateFlow` |
 | Several relays, per-relay status (`getRelayStatuses`) | Yes | Yes | Yes |

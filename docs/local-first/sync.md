@@ -88,6 +88,142 @@ uniquely keyed and deduplicated by `(ownerId, eventId)` and applies are
 idempotent under LWW,
 the device rebuilds identical state regardless of pull order.
 
+## Identity at boot
+
+> **Status.** Normative for every engine. TypeScript implements it
+> (`packages/simplysync-engine`, `test/identity-boot.test.ts`). **Swift and
+> Kotlin do not yet**: they still treat an invalid credential as absent and
+> mint over it (see the [porting checklist](#porting-checklist)).
+
+Boot must never let a credential it cannot trust adopt rows that belong to
+another owner. A credential that does not parse is not "no credential", and a
+missing credential is not "first run" when the database already holds an
+owner's rows. Minting in either case silently splits the device from the
+owner's other devices: the next pull 404s, the device re-uploads every row
+under the new owner, and its state reads Synced.
+
+### The owner marker
+
+The database records which owner's rows it holds, in `_sync_meta`:
+
+| Key | Value | Written |
+| --- | --- | --- |
+| `owner:id` | `ownerId` of the owner whose rows the database holds | By every boot that adopts a credential; by restore, reset, import and re-key in the same transaction as their row change, where one exists |
+| `owner:replacing` | `ownerId` a restore, reset or import is switching to | Before that call writes the credential; removed with the row replacement |
+| `owner:rekeying` | `ownerId` a re-key is switching to | Before the re-key writes the credential; removed when `owner:id` moves |
+
+Writing `owner:id` also removes both switch keys. All three keys are
+device-local: an export omits every `owner:`-prefixed key and an import
+ignores them, then sets `owner:id` to the backup's owner inside the import
+transaction. A snapshot can therefore never make an import refuse. A full
+local wipe deletes them with the rest of `_sync_meta`.
+
+A database written before markers existed has no `owner:id`. It gains one on
+its first boot with a valid credential. Until then, "the database belongs to
+an owner" means it holds at least one row in an app table, or relay history
+(any `cursor:`, `push:`, `backfill:` or `epoch:` key, or `relay:history`).
+
+### Decision table
+
+Let *E* be `externalAppOwner`'s credential (`recoveryKey`, else `mnemonic`),
+*S* the value read from secure storage under `<name>:mnemonic`, *M*
+`owner:id`, *R* `owner:replacing`, *K* `owner:rekeying`. A credential is
+valid when `deriveIdentity` accepts it; *C* is the owner it derives. Evaluate
+in order; the first matching row applies. "Refuse" means: write nothing to
+secure storage, make no relay request, and fail boot with an `InitError`
+carrying the `kind`.
+
+| # | Condition | Action |
+| --- | --- | --- |
+| 1 | `externalAppOwner` is set and *E* is not valid (including empty) | Refuse `invalidExternalCredential`. Never fall through to *S*. |
+| 2 | *E* valid, *M* set, *M* ≠ *C* | Refuse `credentialOwnerMismatch`. |
+| 3 | *E* valid | Adopt *C*. Set *M* = *C*. |
+| 4 | Reading *S* throws | Fail boot with an `InitError` (no `kind`), as before. |
+| 5 | *S* absent or empty, and the database belongs to an owner (*M* set, or the legacy evidence above) | Refuse `missingStoredCredential`. |
+| 6 | *S* absent or empty | First run: mint a phrase, write it to secure storage, **then** set *M*. |
+| 7 | *S* present but not valid | Refuse `invalidStoredCredential`. |
+| 8 | *S* valid, *M* = *C* | Adopt *C*. |
+| 9 | *S* valid, *M* ≠ *C* (or *M* unset), *R* = *C* | An interrupted restore, reset or import: replace the database with an empty one, set *M* = *C*, adopt *C*. |
+| 10 | *S* valid, *M* ≠ *C* (or *M* unset), *K* = *C* | An interrupted re-key: repeat the re-key's owner sync reset (rows kept), set *M* = *C*, adopt *C*. |
+| 11 | *S* valid, *M* set, *M* ≠ *C* | Refuse `credentialOwnerMismatch`. |
+| 12 | *S* valid, *M* unset | Upgrade: adopt *C*, set *M* = *C*. |
+
+After adopting from *S* (rows 8–12), set *M* = *C* (removing *R*, *K*) and,
+only then, rewrite *S* in its canonical spelling if it differs. A refusal
+leaves *S* byte-for-byte as it was, including a canonical-spelling rewrite.
+The refusal message names the condition and the way out, never the credential.
+
+### While boot is refused
+
+`engine.ready` rejects with a `SyncInitError` (`type: "InitError"`, `kind` as
+above); `getError()` holds `{ type: "InitError", kind, message }`. The engine
+stays open for a recovery screen:
+
+| Surface | Behaviour |
+| --- | --- |
+| Queries (`createQuery`, `getQueryRows`, `subscribeQuery`, `loadQuery`) | Read local rows. `loadQuery` resolves. |
+| `appOwner` | Resolves `null`. |
+| Writes (`insert`, `update`, `upsert`, `delete`, `restore`, `batch`, `deleteMany`, including `local` writes) | Return `{ ok: false }` with the refusal message. Nothing is written. |
+| `purgeDeleted`, `purgeRows` | Return `{ purged: 0 }`. |
+| `sync()`, `setTransports`, polling | No relay request. |
+| `getRelayStatuses()` | One entry per relay, `reachable: false`, no request. |
+| `exportDatabase()` | Rejects with the `SyncInitError`: a snapshot carries a credential and there is none. |
+| `closePreviousAppOwner()` | Returns `[]`. |
+| Deferred-event replay | Not run until recovery. |
+
+Recovery calls (each finishes the skipped boot work in place — replay,
+first sync, polling — and clears the error; `ready` stays rejected):
+
+| Call | Under a stored credential | Under `externalAppOwner` |
+| --- | --- | --- |
+| `restoreAppOwner(phrase)` | Phrase of *M*: write *S*, keep every row, no relay check, no wipe; then `reloadApp`. Any other phrase: the ordinary restore (relay check unless `force`, wipe, pull). | Throws: only the app can change what it supplies. |
+| `rekeyAppOwner({ recoveryKey? })` | Start a new owner and keep the rows: write *K*, reset owner sync state, write *S*, reset again, set *M*. No retiring credential and no close (`closed: []`, whatever `closeOldOwner` says). `previousOwnerId` is *M* (`null` on a pre-marker database). Refuses the credential of *M* (restore it instead). | After `credentialOwnerMismatch` only: move the rows to *E*'s owner (reset owner sync state, set *M*). A `recoveryKey` naming any other owner is refused. Otherwise throws. |
+| `resetAppOwner({ force: true })` | New owner, empty database. Without `force` it throws (no identity to ask a relay with). | Throws. |
+| `importDatabase(file, secret)` | As normal; the file's secret must be passed explicitly. | Only a backup of *E*'s owner. |
+
+### Owner switches and their crash windows
+
+Secure storage and SQLite cannot share a transaction. Each switch writes its
+switch key first, so that every stopping point boots without refusing:
+
+| Flow | Order | Stop after the credential write boots… |
+| --- | --- | --- |
+| Restore / reset | *R*; *S*; wipe + *M* (one transaction) | Row 9: the wipe the user confirmed is finished. |
+| Import | *R*; *S*; replace rows + meta + *M* (one transaction) | Row 9: the backup's owner on an empty database; re-running the import completes it. (Before markers, this window booted the backup's owner over the previous rows and their delivery state.) |
+| Re-key (healthy or refused) | [retiring credential;] *K*; reset; *S*; reset; *M* | Row 10: the new owner over the kept, reset rows. |
+| Re-key under `externalAppOwner` after a mismatch | reset; *M* (no credential write) | A stop before *M* boots refused again; the call is repeatable. |
+| First run | *S*; *M* | Row 12 on an empty database. |
+| Restore / reset under `externalAppOwner` | *S*; wipe, *M* left unset | Row 3 adopts *E* on the next boot. |
+
+A stop before the credential write boots row 8 and drops the stale switch key.
+A failed credential write removes the switch key it wrote. An app that changes
+`externalAppOwner` over the same database is refused (row 2); one that
+replaces the database with it (as the TodoList web demo does) boots normally.
+
+### Porting checklist
+
+For Swift (`Sources/SimplySync/Engine/SyncEngine.swift`, `loadIdentity`) and
+Kotlin (`apps/todolist/kotlin/.../SyncEngine.kt`, boot):
+
+1. Fix the existing bug first: an invalid `externalAppOwner` currently falls
+   through and can overwrite a valid stored credential. Row 1 refuses instead.
+2. Add the three `_sync_meta` keys with the exact names above; exclude
+   `owner:` keys from snapshot export and ignore them on import; set
+   `owner:id` inside the import transaction.
+3. Implement the decision table in order, with the four `kind` strings
+   verbatim (Swift: an error case per kind; Kotlin: an exception with a
+   `kind`). Refusals must not write the Keychain/Keystore, including the
+   canonical-spelling rewrite.
+4. Write `owner:replacing` / `owner:rekeying` before the credential write in
+   restore, reset, import and re-key, and remove them when the credential write
+   fails. Set `owner:id` with the wipe, the import, and the re-key's second
+   reset.
+5. Keep a refused engine open: local reads work; writes, export, purge and
+   sync refuse or no-op as in the table; the four recovery calls work as
+   above, including `rekeyAppOwner` without a current identity.
+6. Port `test/identity-boot.test.ts` case for case, including each crash
+   window, and assert secure storage is unchanged after every refusal.
+
 ## The encrypted envelope (crypto)
 
 All crypto goes through WebCrypto (`crypto.subtle`). No native crypto lives in the
@@ -721,11 +857,11 @@ what the design guarantees; availability is what self-hosting is for.
   `rekeyAppOwner()`, available in every engine. It re-seeds current rows, not history, cannot reach data
   already pulled with the old phrase, and leaves blobs to the app
   ([details](#my-recovery-phrase-leaks)).
-- A stored recovery credential that reads back but does not parse (a corrupted
-  or truncated secure-storage value) is treated as absent: the engine mints a
-  new owner and overwrites the stored value. Local rows are kept and re-seeded
-  under the new owner, so the device silently splits from the owner's other
-  devices, and events already sealed for the old owner are refused by the
-  relay. Restoring the original phrase with `restoreAppOwner` recovers the old
-  owner. A storage read that throws fails boot instead. Refusing to boot on an
-  unparseable value is planned; it needs a recovery path in apps first.
+- A recovery credential boot cannot trust (unparseable, missing over an
+  owned database, or naming another owner than the rows) is refused by the
+  TypeScript engine; see [Identity at boot](#identity-at-boot). **Swift and
+  Kotlin still fall through until ported:** they treat an unparseable stored
+  or external credential as absent, mint a new owner, overwrite the stored
+  value and keep the local rows, so the device silently splits from the
+  owner's other devices. Restoring the original phrase with `restoreAppOwner`
+  recovers the old owner there.

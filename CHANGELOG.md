@@ -82,6 +82,37 @@ operators) observe without any code change on their side.
 
 ### Changed
 
+- **Behaviour change (TypeScript engine) — handle this before upgrading:**
+  boot no longer mints a new owner over a recovery credential it cannot
+  trust. `engine.ready` now rejects with a `SyncInitError` (exported from
+  `@simplysync/engine`), and `getError()` / `useSyncError()` returns
+  `{ type: "InitError", kind }`, when:
+  - `invalidStoredCredential`: the stored credential does not parse
+    (previously: a new owner was minted and the stored value overwritten);
+  - `missingStoredCredential`: no stored credential, but the database already
+    holds an owner's rows (previously: a new owner adopted them);
+  - `credentialOwnerMismatch`: a valid stored or `externalAppOwner`
+    credential names a different owner than the database's rows;
+  - `invalidExternalCredential`: `externalAppOwner` does not parse
+    (previously: fell through to the stored credential).
+
+  Nothing is written to secure storage and no relay is contacted. Catch the
+  error and offer `restoreAppOwner(phrase)` (the data's own phrase keeps every
+  row, no relay check) or `rekeyAppOwner()` (a new key that keeps the data);
+  `resetAppOwner({ force: true })` and `importDatabase` also work. Local reads
+  keep working while refused; writes, export, purge and sync refuse. See
+  [Client API → When boot refuses the recovery key](docs/local-first/guide.md#when-boot-refuses-the-recovery-key)
+  and the normative rules in
+  [Identity at boot](docs/local-first/sync.md#identity-at-boot). Healthy
+  installs see no change beyond a new device-local `_sync_meta` key,
+  `owner:id`, written on the first boot after upgrading (plus
+  `owner:replacing` / `owner:rekeying` during an owner switch); none of them
+  travel in snapshots. Related changes: a restore, reset or import
+  interrupted after its credential write now boots into an emptied database
+  instead of the new owner over the previous rows; under `externalAppOwner`,
+  `importDatabase` accepts only a backup of the supplied owner; `restoreAppOwner`
+  and `resetAppOwner` wait for boot to finish; `RekeyResult.previousOwnerId`
+  is `string | null`. Swift and Kotlin still fall through until ported.
 - **Behaviour change:** every engine boot mints a fresh random device id
   instead of reusing one from secure storage. A persisted id was copied by
   device backups and phone migrations, so two clones could mint the same HLC
