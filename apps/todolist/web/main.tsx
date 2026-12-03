@@ -748,7 +748,37 @@ function App({
   );
 }
 
+// The browser driver holds an exclusive Web Lock per database
+// ("simplysync:<name>"), so a second tab of the demo can't open Alice or Bob.
+// Say so, then reload by itself once the other tab lets go.
+async function waitForOtherTab(root: HTMLElement): Promise<boolean> {
+  const locks = navigator.locks;
+  if (!locks?.query) return false;
+  const names = DEVICES.map((device) => `simplysync:${device.name}`);
+  const { held = [] } = await locks.query();
+  if (!held.some((lock) => lock.name && names.includes(lock.name))) return false;
+
+  createRoot(root).render(
+    <StrictMode>
+      <main className="pg-onboarding">
+        <p className="pg-onboarding-kicker">Already open</p>
+        <h1>The demo is open in another tab</h1>
+        <p className="pg-onboarding-copy">
+          Alice's and Bob's databases can only be open in one tab at a time.
+          Close the other tab and this one picks up where it left off.
+        </p>
+      </main>
+    </StrictMode>,
+  );
+  await Promise.all(names.map((name) => locks.request(name, async () => undefined)));
+  location.reload();
+  return true;
+}
+
 async function bootstrap(): Promise<void> {
+  const app = document.getElementById("app");
+  if (app && (await waitForOtherTab(app))) return;
+
   const secureStorage = createEncryptedSecureStorage({
     databaseName: DB_NAME,
   });
