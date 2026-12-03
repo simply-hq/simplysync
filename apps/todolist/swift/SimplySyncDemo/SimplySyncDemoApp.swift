@@ -7,7 +7,9 @@ struct SimplySyncDemoApp: App {
     var body: some Scene {
         WindowGroup {
             if let engine = model.engine {
-                if model.isRestoringOwner {
+                if let refusal = model.refusal {
+                    RefusedRecoveryView(model: model, refusal: refusal)
+                } else if model.isRestoringOwner {
                     RestoreOwnerView(model: model)
                 } else if model.needsRecoveryConfirmation {
                     RecoveryBackupView(model: model)

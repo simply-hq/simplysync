@@ -136,6 +136,51 @@ struct RestoreOwnerView: View {
     }
 }
 
+/// Shown when the engine refused the saved recovery key at boot. The todos are
+/// still on this device and nothing was changed; the two ways out both keep
+/// them: enter the recovery key they belong to, or start a new key.
+struct RefusedRecoveryView: View {
+    @ObservedObject var model: AppModel
+    let refusal: EngineError
+    @State private var input = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Spacer()
+            Text("Your recovery key needs attention")
+                .font(.largeTitle.bold())
+            Text(refusal.description)
+                .foregroundStyle(.secondary)
+
+            TextField("your recovery phrase", text: $input, axis: .vertical)
+                .textFieldStyle(.roundedBorder)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .lineLimit(1...4)
+
+            Button("Use this recovery key") {
+                Task { await model.recover(with: input) }
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+            // After an unreadable or missing key, or one of another owner:
+            // these todos move to a new owner. (Under externalAppOwner only the
+            // app can supply the right owner; this demo doesn't use it.)
+            Button("Start a new key and keep my todos") {
+                Task { await model.startNewKeyKeepingTodos() }
+            }
+            .buttonStyle(.bordered)
+
+            if let error = model.errorMessage {
+                Text(error).font(.footnote).foregroundStyle(.red)
+            }
+            Spacer()
+        }
+        .padding(24)
+    }
+}
+
 /// The synced todo list. Reads rows from the engine's reactive `LiveQuery`, writes
 /// with `engine.insert`/`update`, shows live `engine.syncState`, and lets you edit
 /// the relay URL and reveal the recovery key (to mirror the owner elsewhere).
