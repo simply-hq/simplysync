@@ -112,7 +112,10 @@ The database records which owner's rows it holds, in `_sync_meta`:
 | `owner:replacing` | `ownerId` a restore, reset or import is switching to | Before that call writes the credential; removed with the row replacement |
 | `owner:rekeying` | `ownerId` a re-key is switching to | Before the re-key writes the credential; removed when `owner:id` moves |
 
-Writing `owner:id` also removes both switch keys. All three keys are
+Writing `owner:id` also removes both switch keys, and writing either switch
+key removes the other in the same transaction: at most one switch is in
+flight, so a key left by an abandoned restore can never make boot empty a
+database that a later re-key meant to keep. All three keys are
 device-local: an export omits every `owner:`-prefixed key and an import
 ignores them, then sets `owner:id` to the backup's owner inside the import
 transaction. A snapshot can therefore never make an import refuse. A full
@@ -215,8 +218,8 @@ Kotlin (`apps/todolist/kotlin/.../SyncEngine.kt`, boot):
    `kind`). Refusals must not write the Keychain/Keystore, including the
    canonical-spelling rewrite.
 4. Write `owner:replacing` / `owner:rekeying` before the credential write in
-   restore, reset, import and re-key, and remove them when the credential write
-   fails. Set `owner:id` with the wipe, the import, and the re-key's second
+   restore, reset, import and re-key (removing the other switch key in the same
+   transaction), and remove them when the credential write fails. Set `owner:id` with the wipe, the import, and the re-key's second
    reset.
 5. Keep a refused engine open: local reads work; writes, export, purge and
    sync refuse or no-op as in the table; the four recovery calls work as

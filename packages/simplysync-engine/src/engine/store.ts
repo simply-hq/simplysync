@@ -453,8 +453,20 @@ export function createStore(
   const markOwnerSwitch = (
     mode: "replacing" | "rekeying",
     ownerId: string,
-  ): void =>
-    setMeta(mode === "replacing" ? OWNER_REPLACING_KEY : OWNER_REKEYING_KEY, ownerId);
+  ): void => {
+    const { driver } = state;
+    if (!driver) return;
+    // One switch at a time. A marker left by an earlier, abandoned switch to
+    // the same owner must not decide how boot finishes this one: `replacing`
+    // empties the database, `rekeying` keeps every row.
+    driver.transaction(() => {
+      clearOwnerSwitch();
+      setMeta(
+        mode === "replacing" ? OWNER_REPLACING_KEY : OWNER_REKEYING_KEY,
+        ownerId,
+      );
+    });
+  };
   // Evidence that a database without a marker (written before markers
   // existed) already belonged to an owner: app rows, or relay history.
   const holdsOwnerData = (): boolean => {

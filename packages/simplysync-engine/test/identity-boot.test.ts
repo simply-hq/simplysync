@@ -594,6 +594,32 @@ describe("identity at boot: legitimate owner switches still boot", () => {
     reboot.engine.close();
   });
 
+  test("crash window: a re-key keeps the rows even when an abandoned restore named the same owner", async () => {
+    const phrase = createMnemonic();
+    const next = createMnemonic();
+    const nextOwner = (await deriveIdentity(next)).ownerId;
+    const db = await owned(phrase);
+    const dying = dyingAfterWrite({ [MNEMONIC]: phrase }, MNEMONIC);
+    const first = boot({ db, secure: dying.secure });
+    await first.engine.ready;
+    // What a restore to `next` that never reached its credential write leaves
+    // in a session that kept running (a boot would have cleared it).
+    db.run(
+      `insert into _sync_meta (key, value) values ('owner:replacing', ?)`,
+      [nextOwner],
+    );
+    void first.engine.rekeyAppOwner({ recoveryKey: next, closeOldOwner: false });
+    await dying.died;
+    first.engine.close();
+    expect(meta(db, "owner:replacing")).toBeNull();
+
+    const reboot = boot({ db, secure: dying.inner });
+    await reboot.engine.ready;
+    expect((await reboot.engine.appOwner)?.id).toBe(nextOwner);
+    expect(await bodies(reboot.engine)).toEqual(["alpha", "beta"]);
+    reboot.engine.close();
+  });
+
   test("a failed credential write during restore leaves no switch marker behind", async () => {
     const phrase = createMnemonic();
     const db = await owned(phrase);
