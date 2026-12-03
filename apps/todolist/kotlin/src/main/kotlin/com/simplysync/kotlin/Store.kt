@@ -21,6 +21,14 @@ class Store(private val schema: Schema, private val config: SyncEngineConfig) {
         const val RELAY_HISTORY_KEY = "relay:history"
         private const val RELAY_HISTORY_WHERE =
             "key glob 'push:*' or key glob 'cursor:*' or key glob 'backfill:*' or key = '$RELAY_HISTORY_KEY'"
+
+        // `_sync_meta` keys naming the owner whose rows this database holds, and
+        // an owner switch in flight. An on-disk contract shared with the
+        // TypeScript and Swift engines (docs/local-first/sync.md, "Identity at boot").
+        const val OWNER_KEY = "owner:id"
+        const val OWNER_REPLACING_KEY = "owner:replacing"
+        const val OWNER_REKEYING_KEY = "owner:rekeying"
+        private const val OWNER_KEY_PREFIX = "owner:"
     }
 
     var driver: SqliteDriver? = null
@@ -89,6 +97,67 @@ class Store(private val schema: Schema, private val config: SyncEngineConfig) {
 
     fun hasRelayHistory(): Boolean =
         driver?.select("select 1 from \"$META\" where $RELAY_HISTORY_WHERE limit 1")?.isNotEmpty() == true
+
+    // Which owner's rows this database holds. Boot compares it with the
+    // credential it is about to use, so a lost, corrupted or swapped credential
+    // cannot silently adopt another owner's rows. The two switch keys name the
+    // owner a credential write is moving to, written before that write: secure
+    // storage and SQLite cannot share a transaction, and these let boot tell an
+    // interrupted switch from a credential swapped underneath the rows.
+    // Device-local: never exported, ignored on import.
+
+    fun clearOwnerSwitch() {
+        driver?.exec(
+            "delete from \"$META\" where key in (?, ?)",
+            listOf(SqliteValue.Text(OWNER_REPLACING_KEY), SqliteValue.Text(OWNER_REKEYING_KEY)),
+        )
+    }
+
+    // No transaction needed: a stop between the two leaves a switch key beside
+    // a marker that already matches, which the next boot clears.
+    fun setOwnerMarker(ownerId: String) {
+        setMeta(OWNER_KEY, ownerId)
+        clearOwnerSwitch()
+    }
+
+    /**
+     * One switch at a time. A key left by an earlier, abandoned switch to the
+     * same owner must not decide how boot finishes this one: `replacing`
+     * empties the database, `rekeying` keeps every row.
+     */
+    fun markOwnerSwitch(key: String, ownerId: String) {
+        val driver = driver ?: return
+        driver.transaction {
+            clearOwnerSwitch()
+            setMeta(key, ownerId)
+        }
+    }
+
+    /**
+     * Evidence that a database without a marker (written before markers
+     * existed) already belonged to an owner: app rows, or relay history.
+     */
+    fun holdsOwnerData(): Boolean {
+        val driver = driver ?: return false
+        return hasRelayHistory() ||
+            driver.select("select 1 from \"$META\" where key glob 'epoch:*' limit 1").isNotEmpty() ||
+            schema.tableNames.any { driver.select("select 1 from \"$it\" limit 1").isNotEmpty() }
+    }
+
+    /**
+     * Drop every row and all sync state in one transaction, then write the
+     * meta an owner switch starts from. [ownerId], when given, becomes the
+     * marker, so the empty database is claimed atomically.
+     */
+    fun replaceWithEmpty(ownerId: String?, profileMarker: String) {
+        val driver = driver ?: return
+        driver.transaction {
+            wipeLocalData()
+            setMeta(LEGACY_IMPORTED_KEY, "3")
+            setMeta(MNEMONIC_PROFILE_META, profileMarker)
+            if (ownerId != null) setMeta(OWNER_KEY, ownerId)
+        }
+    }
 
     fun deferRemoteEvent(eventId: String, payloadJson: String, retryAfterMs: Long? = null) {
         driver?.exec(
@@ -350,11 +419,13 @@ class Store(private val schema: Schema, private val config: SyncEngineConfig) {
      * outbox delivered, and the outbox is not in the file: carrying them would
      * make the importer skip re-seeding relays that never got the exporter's
      * pending edits. The profile marker is rewritten from the adopted
-     * credential, and the deferred-scan keys describe a table that starts empty.
+     * credential, the `owner:` keys describe this device's database, and the
+     * deferred-scan keys describe a table that starts empty.
      */
     private fun isPortableMetaKey(key: String): Boolean =
         !key.startsWith("push:") && !key.startsWith("backfill:") &&
             !key.startsWith("deferred:opaque:") &&
+            !key.startsWith(OWNER_KEY_PREFIX) &&
             key != MNEMONIC_PROFILE_META && key != LEGACY_IMPORTED_KEY
 
     /**
@@ -463,8 +534,9 @@ class Store(private val schema: Schema, private val config: SyncEngineConfig) {
      * four internal tables start clean (no outbox, seen set or deferred events,
      * no `push:`/`backfill:` marker, so every relay is re-seeded from the rows)
      * and every row is written verbatim, keeping its `updatedAt` HLC for LWW.
+     * The database is then marked as [ownerId]'s in the same transaction.
      */
-    fun importSnapshot(snapshot: ParsedSnapshot, profileMarker: String) {
+    fun importSnapshot(snapshot: ParsedSnapshot, profileMarker: String, ownerId: String) {
         val driver = driver ?: throw EngineException("Database not ready.")
         driver.transaction {
             wipeLocalData()
@@ -472,6 +544,7 @@ class Store(private val schema: Schema, private val config: SyncEngineConfig) {
             for ((key, value) in snapshot.meta) setMeta(key, value)
             setMeta(MNEMONIC_PROFILE_META, profileMarker)
             setMeta(LEGACY_IMPORTED_KEY, "3")
+            setMeta(OWNER_KEY, ownerId)
         }
     }
 }

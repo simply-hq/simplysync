@@ -20,6 +20,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock as withMutex
 import kotlinx.coroutines.yield
 import kotlinx.serialization.json.Json
 
@@ -67,6 +69,15 @@ class SyncEngine(
     val syncState: StateFlow<SyncState> get() = mutableSyncState.asStateFlow()
     private val mutableError = MutableStateFlow<String?>(null)
     val lastError: StateFlow<String?> get() = mutableError.asStateFlow()
+    private val mutableRefusal = MutableStateFlow<SyncInitException?>(null)
+    /**
+     * Why boot refused the recovery credential, or null — the `getError()`
+     * InitError analog (docs/local-first/sync.md, "Identity at boot"). While
+     * set, local reads work, writes and sync refuse, and the recovery calls
+     * ([restoreAppOwner], [rekeyAppOwner], [resetAppOwner] with `force`,
+     * [importDatabase]) clear it.
+     */
+    val refusal: StateFlow<SyncInitException?> get() = mutableRefusal.asStateFlow()
 
     private var syncJob: Job? = null
     private var syncRequested = false
@@ -110,86 +121,216 @@ class SyncEngine(
     // boot could read a `by lazy` field that was still null, fail, and leave
     // the engine in its initial state for good.
     private val bootJob: Job = scope.launch(start = CoroutineStart.LAZY) { boot() }
+    // Serializes boot with retryBoot, so two retries never run the identity
+    // decision side by side.
+    private val bootMutex = Mutex()
 
     internal enum class Mode { INSERT, UPDATE, UPSERT, DELETE, RESTORE }
 
-    /** Resolves once the DB is open and the owner is loaded — the `engine.ready` analog. */
-    suspend fun ready() = bootJob.join()
+    /**
+     * Resolves once the DB is open and the owner is loaded — the `engine.ready`
+     * analog. Throws [SyncInitException] while boot's refusal of the recovery
+     * credential stands ([refusal]); returns normally once a recovery call has
+     * adopted an owner. Any other boot failure is reported on [lastError] only.
+     */
+    suspend fun ready() {
+        bootJob.join()
+        mutableRefusal.value?.let { throw it }
+    }
+
+    /**
+     * Run boot again after it failed without refusing — the secure store threw
+     * (an Android Keystore before the first unlock, in Direct Boot), or the
+     * database could not open. Such a boot wrote nothing, published no
+     * [refusal] and has no owner: [ready] returned, [appOwner] is null and
+     * [lastError] says why. Call this once the store is usable (for example
+     * on `ACTION_USER_UNLOCKED`). Returns true when the engine now has an
+     * owner; throws [SyncInitException] if the identity decision refuses; a
+     * no-op returning the current state when boot already finished, refused,
+     * or the engine is closed.
+     */
+    suspend fun retryBoot(): Boolean {
+        bootJob.join()
+        if (scope.coroutineContext[Job]?.isActive == true) boot()
+        mutableRefusal.value?.let { throw it }
+        return lock.withLock { schemaReady && identity != null }
+    }
 
     // ----- Boot -------------------------------------------------------------
 
-    private suspend fun boot() {
+    private suspend fun boot() = bootMutex.withMutex {
+        // Boot ran to the end (adopted or refused): nothing to retry.
+        if (lock.withLock { schemaReady }) return@withMutex
+        mutableError.value = null
         try {
-            val driver = deps.makeDriver(config.name)
-            lock.withLock {
+            val driver = lock.withLock { store.driver } ?: deps.makeDriver(config.name)
+            val refused = lock.withLock {
                 store.driver = driver
                 store.ensureSchema()
-                loadIdentity()
+                val refused = try {
+                    resolveIdentity()
+                    null
+                } catch (e: SyncInitException) {
+                    e
+                }
+                // A fresh device id every boot, never persisted: a persisted id
+                // is cloned by device backups, and two clones stamping the same
+                // millis+counter mint one event id that relays dedupe, dropping
+                // an edit. The legacy `<name>:deviceId` item stays put for
+                // downgrades. A refused engine gets its clock too, so a recovery
+                // call can write without booting again.
+                val device = Base64Url.encode(Crypto.randomBytes(8))
+                deviceId = device
+                clock = HlcClock(device).also {
+                    it.seed(
+                        store.getMeta("hlc:time")?.toLongOrNull() ?: 0,
+                        store.getMeta("hlc:counter")?.toIntOrNull() ?: 0,
+                    )
+                }
                 cache.schemaReady = true
                 schemaReady = true
-                clock?.seed(
-                    store.getMeta("hlc:time")?.toLongOrNull() ?: 0,
-                    store.getMeta("hlc:counter")?.toIntOrNull() ?: 0,
-                )
+                refused?.also {
+                    mutableRefusal.value = it
+                    cache.refreshAll()
+                }
+            }
+            if (refused != null) {
+                // Local rows stay readable for a recovery screen; nothing is
+                // replayed, written or synced until a recovery call.
+                setError(refused.message.orEmpty())
+                return@withMutex
             }
             replayDeferredAtBoot()
             lock.withLock { cache.refreshAll() }
-            if (transports.isNotEmpty()) {
-                scope.launch { sync() }
-                startPolling()
-                // Finish a re-key's close that a crash or an unreachable relay
-                // left pending. Boot always syncs here, so this always runs.
-                scope.launch { runCatching { closePreviousAppOwner() } }
-            }
+            startBackground()
         } catch (e: Exception) {
             setError(describe(e))
         }
     }
 
-    private fun loadIdentity() {
-        // An app-supplied credential that does not parse is a bug in the app,
-        // not "no credential": minting here would overwrite the stored one.
-        config.externalAppOwner?.let { external ->
-            if (runCatching { IdentityDeriver.derive(external.recoveryKey) }.isFailure) {
-                throw EngineException(
-                    "The externalAppOwner credential is not a valid recovery key or phrase. Nothing was changed.",
-                )
+    // Background work a booted engine runs: the first sync, polling, and a
+    // re-key's close that a crash or an unreachable relay left pending. A
+    // refused boot skips it until a recovery call adopts an owner.
+    private fun startBackground() {
+        if (lock.withLock { transports }.isEmpty()) return
+        scope.launch { sync() }
+        startPolling()
+        scope.launch { runCatching { closePreviousAppOwner() } }
+    }
+
+    // A recovery call adopted an owner on a refused engine: finish the boot it
+    // skipped, in place.
+    private suspend fun leaveRefusal() {
+        val refused = mutableRefusal.value ?: return
+        if (!mutableRefusal.compareAndSet(refused, null)) return
+        mutableError.value = null
+        replayDeferredAtBoot()
+        lock.withLock { cache.refreshAll() }
+        startBackground()
+    }
+
+    // Messages name the condition and the way out; never the credential.
+    private fun refuse(kind: InitErrorKind): Nothing = throw SyncInitException(
+        kind,
+        when (kind) {
+            InitErrorKind.INVALID_STORED_CREDENTIAL ->
+                "The saved recovery key can't be read. Nothing was changed. Enter the recovery key or phrase, or start a new one that keeps this device's data."
+            InitErrorKind.MISSING_STORED_CREDENTIAL ->
+                "This device's data belongs to an owner whose recovery key is missing from secure storage. Nothing was changed. Enter the recovery key or phrase, or start a new one that keeps this device's data."
+            InitErrorKind.CREDENTIAL_OWNER_MISMATCH ->
+                "The recovery key belongs to a different owner than this device's data. Nothing was changed. Enter the recovery key or phrase for this data, or start a new one that keeps it."
+            InitErrorKind.INVALID_EXTERNAL_CREDENTIAL ->
+                "The externalAppOwner credential is not a valid recovery key or phrase. Nothing was changed."
+        },
+    )
+
+    private fun externalCredential(): String? =
+        config.externalAppOwner?.let { it.recoveryKey.ifEmpty { it.mnemonic.orEmpty() } }
+
+    /**
+     * The boot decision table (docs/local-first/sync.md, "Identity at boot").
+     * Runs under [lock] with the schema in place; every refusal throws before
+     * anything is written, to secure storage or the database.
+     *
+     * A phrase can name two owners, one per [MnemonicIdentityProfile]. The
+     * owner keys decide between them: whichever derivation names `owner:id`
+     * (or the owner a switch was moving to) is the one adopted, and the
+     * profile marker is repaired to match, so a lost or stale marker never
+     * reads as a mismatch. The configured or recorded profile only decides
+     * for a database without those keys (row 12), through the ladder in
+     * [resolveMnemonicProfile].
+     */
+    private fun resolveIdentity() {
+        val owner = store.getMeta(Store.OWNER_KEY)
+        val external = externalCredential()
+        if (external != null) {
+            val candidates = derivations(external) ?: refuse(InitErrorKind.INVALID_EXTERNAL_CREDENTIAL)
+            val chosen = if (owner == null) {
+                candidates.first()
+            } else {
+                candidates.firstOrNull { it.second.ownerId == owner }
+                    ?: refuse(InitErrorKind.CREDENTIAL_OWNER_MISMATCH)
             }
+            store.setOwnerMarker(chosen.second.ownerId)
+            adopt(chosen.first, chosen.second)
+            return
         }
-        var secret = config.externalAppOwner?.recoveryKey ?: deps.secureStorage.getItem(mnemonicKey)
-        // A new owner gets the human format (parity with the TS engine): a
-        // phrase is what a user can actually write down. `sf1_` stays readable
-        // forever for everyone who already holds one.
-        var minted = false
-        if (secret == null || runCatching { IdentityDeriver.derive(secret!!) }.isFailure) {
+        val stored = deps.secureStorage.getItem(mnemonicKey)
+        if (stored.isNullOrEmpty()) {
+            if (owner != null || store.holdsOwnerData()) refuse(InitErrorKind.MISSING_STORED_CREDENTIAL)
+            // First run. A new owner gets the human format (parity with the TS
+            // engine) on the SimplySync profile; there is no prior derivation
+            // to infer. Credential before marker: a stop between them boots
+            // this credential over an empty, unmarked database, which adopts it.
             val fresh = Bip39.generate()
             deps.secureStorage.setItem(mnemonicKey, fresh)
-            secret = fresh
-            minted = true
+            val minted = IdentityDeriver.derive(fresh, MnemonicIdentityProfile.SIMPLYSYNC_V1)
+            store.setOwnerMarker(minted.ownerId)
+            adopt(MnemonicIdentityProfile.SIMPLYSYNC_V1, minted)
+            return
         }
-        // A credential this boot just created has no prior derivation to infer,
-        // so it is SIMPLYSYNC_V1 by construction. Running the heuristic on it
-        // would be wrong: its last resort reads "database has rows" as evidence
-        // of a legacy owner, which would mislabel a fresh phrase on a device
-        // whose rows outlived its secure storage. A minted `sf1_` key used to
-        // short-circuit that ladder on the prefix; this keeps the same outcome.
-        val profile =
-            if (minted) MnemonicIdentityProfile.SIMPLYSYNC_V1
-            else resolveMnemonicProfile(secret!!)
-        val derived = IdentityDeriver.derive(secret!!, profile)
+        val candidates = derivations(stored) ?: refuse(InitErrorKind.INVALID_STORED_CREDENTIAL)
+        fun naming(ownerId: String?) = ownerId?.let { id -> candidates.firstOrNull { it.second.ownerId == id } }
+        val chosen = naming(owner)
+            // Restore, reset or import stopped after saving the credential and
+            // before replacing the rows. The user confirmed that replacement;
+            // finish it rather than run the new owner over the old owner's rows
+            // and delivery state. An interrupted import is re-run by the user.
+            ?: naming(store.getMeta(Store.OWNER_REPLACING_KEY))?.also {
+                store.replaceWithEmpty(it.second.ownerId, it.first.storageValue)
+            }
+            // A re-key stopped after saving the credential. Its reset already
+            // ran; repeat it to drop anything a pass wrote around the crash.
+            ?: naming(store.getMeta(Store.OWNER_REKEYING_KEY))?.also { store.resetOwnerSyncState() }
+            ?: if (owner != null) refuse(InitErrorKind.CREDENTIAL_OWNER_MISMATCH) else candidates.first()
+        store.setOwnerMarker(chosen.second.ownerId)
+        adopt(chosen.first, chosen.second)
+        // Persist the normalized spelling (trimmed key or normalized phrase) so
+        // every later boot sees one canonical value. Only after the marker.
+        if (stored != chosen.second.recoveryKey) deps.secureStorage.setItem(mnemonicKey, chosen.second.recoveryKey)
+    }
+
+    /**
+     * Every owner [secret] can name, the preferred derivation first, or null
+     * when it does not parse. An `sf1_` key names one owner; a phrase names
+     * one per profile, preferring what [resolveMnemonicProfile] picks (the
+     * configured [SyncEngineConfig.mnemonicIdentityProfile] first). Caller
+     * holds [lock].
+     */
+    private fun derivations(secret: String): List<Pair<MnemonicIdentityProfile, Identity>>? {
+        val parsed = runCatching { IdentityDeriver.derive(secret) }.getOrNull() ?: return null
+        if (parsed.source == Identity.Source.RECOVERY_KEY) return listOf(MnemonicIdentityProfile.SIMPLYSYNC_V1 to parsed)
+        val preferred = resolveMnemonicProfile(secret)
+        return MnemonicIdentityProfile.entries.sortedBy { it != preferred }
+            .map { it to IdentityDeriver.derive(secret, it) }
+    }
+
+    /** Make [derived] the current owner and record its profile. Caller holds [lock]. */
+    private fun adopt(profile: MnemonicIdentityProfile, derived: Identity) {
         persistMnemonicProfile(profile)
-        // A fresh device id every boot, never persisted: a persisted id is
-        // cloned by device backups, and two clones stamping the same
-        // millis+counter mint one event id that relays dedupe, dropping an
-        // edit. The legacy `<name>:deviceId` item stays put for downgrades.
-        val device = Base64Url.encode(Crypto.randomBytes(8))
-        lock.withLock {
-            identity = derived
-            identityProfile = profile
-            deviceId = device
-            clock = HlcClock(device)
-            appOwnerValue = AppOwner(derived.ownerId, derived.recoveryKey, derived.relayAuth, derived.mnemonic)
-        }
+        identity = derived
+        identityProfile = profile
+        appOwnerValue = AppOwner(derived.ownerId, derived.recoveryKey, derived.relayAuth, derived.mnemonic)
     }
 
     /**
@@ -248,9 +389,21 @@ class SyncEngine(
         store.setMeta(MNEMONIC_PROFILE_META, profile.storageValue)
     }
 
+    /**
+     * The profile the database's own owner was derived with, as recorded:
+     * what a re-key from a refused boot derives its new phrase with, so a
+     * device re-keying to the same phrase as a healthy one lands on the same
+     * owner. Caller holds [lock].
+     */
+    private fun recordedProfile(): MnemonicIdentityProfile =
+        config.mnemonicIdentityProfile
+            ?: MnemonicIdentityProfile.fromStorage(store.getMeta(MNEMONIC_PROFILE_META))
+            ?: MnemonicIdentityProfile.fromStorage(deps.secureStorage.getItem(mnemonicProfileKey))
+            ?: MnemonicIdentityProfile.SIMPLYSYNC_V1
+
     // ----- Owner ------------------------------------------------------------
 
-    /** The current owner once boot has resolved. */
+    /** The current owner once boot has resolved; null while boot is refused ([refusal]). */
     suspend fun appOwner(): AppOwner? {
         bootJob.join()
         return lock.withLock { appOwnerValue }
@@ -263,6 +416,11 @@ class SyncEngine(
      * Restore an owner from its recovery key or phrase. By default refuses to wipe
      * local data unless the relay confirms the owner has data; pass `force = true`
      * to switch to a new/empty owner intentionally.
+     *
+     * While boot is refused ([refusal]), the credential of the owner the
+     * database belongs to (`owner:id`, under either mnemonic profile) is
+     * adopted keeping every row, with no relay check; any other credential is
+     * restored as above. Throws under `externalAppOwner` while refused.
      */
     suspend fun restoreAppOwner(recoveryKey: String, force: Boolean = false) {
         restoreAppOwnerInternal(recoveryKey, force, requestedProfile = null)
@@ -286,6 +444,27 @@ class SyncEngine(
         force: Boolean,
         requestedProfile: MnemonicIdentityProfile?,
     ) {
+        bootJob.join()
+        if (mutableRefusal.value != null) {
+            assertRecoverableHere()
+            // Boot refused, and this is the credential of the owner whose rows
+            // the database holds: nothing to wipe or verify. Its outbox,
+            // cursors and delivery state are that owner's, so sync resumes.
+            val own = lock.withLock {
+                val owner = store.getMeta(Store.OWNER_KEY) ?: return@withLock false
+                val match = derivations(recoveryKey)?.firstOrNull { it.second.ownerId == owner }
+                    ?: return@withLock false
+                deps.secureStorage.setItem(mnemonicKey, match.second.recoveryKey)
+                store.setOwnerMarker(owner)
+                adopt(match.first, match.second)
+                true
+            }
+            if (own) {
+                leaveRefusal()
+                deps.reloadApp?.invoke()
+                return
+            }
+        }
         val trimmed = recoveryKey.trim()
         val isMnemonic =
             !trimmed.startsWith(IdentityDeriver.RECOVERY_KEY_PREFIX) && Bip39.isValid(trimmed)
@@ -356,10 +535,20 @@ class SyncEngine(
      * data back from. It therefore refuses unless a relay is confirmed to hold a
      * copy, throwing [IllegalStateException] with the condition that failed so
      * the app can offer the right next step (wait for sync, or export a backup).
-     * Pass [force] once the user has confirmed.
+     * Pass [force] once the user has confirmed. While boot is refused it needs
+     * [force] (no relay can be asked about data without an identity), and
+     * throws under `externalAppOwner`.
      */
     suspend fun resetAppOwner(force: Boolean = false) {
+        bootJob.join()
+        val refused = mutableRefusal.value != null
+        if (refused) assertRecoverableHere()
         if (!force) {
+            // No identity, so no relay can be asked whether it holds this data.
+            check(!refused) {
+                "This device's data can't be confirmed as backed up while boot refuses its recovery key. " +
+                    "Back up your data first. Nothing was changed."
+            }
             val pending = lock.withLock { pendingOutboxCount() }
             check(pending == 0) {
                 "$pending change(s) haven't reached a sync relay yet. Back up your " +
@@ -418,62 +607,95 @@ class SyncEngine(
      * an earlier re-key's close is still pending, or when a legacy-profile
      * phrase would move to an `sf1_` key while closing the old owner (the old
      * phrase could then no longer be derived to close it).
+     *
+     * While boot is refused ([refusal]) this is "start a new owner and keep this
+     * device's data": the rows move to the new owner as above, but the old
+     * credential is gone, so nothing is closed (`closed` is empty) whatever
+     * [closeOldOwner] says, and `previousOwnerId` is the database's `owner:id`
+     * (null on a database from before owner markers). A phrase is derived with
+     * the profile recorded for the database. The credential of the owner the
+     * data belongs to is refused (restore it instead). Under `externalAppOwner`,
+     * and only after a [InitErrorKind.CREDENTIAL_OWNER_MISMATCH] refusal, it
+     * moves the rows to the owner the app supplies.
      */
     suspend fun rekeyAppOwner(recoveryKey: String? = null, closeOldOwner: Boolean = true): RekeyResult {
         bootJob.join()
         val (previous, previousProfile) = lock.withLock { identity to identityProfile }
-        if (previous == null) throw EngineException("The recovery key isn't ready yet. Try again in a moment.")
-        if (config.externalAppOwner != null) {
-            // The next boot would read the app's credential, not the one stored here.
-            throw EngineException(
-                "This app supplies its own owner (externalAppOwner); re-key it there. Nothing was changed.",
-            )
+        val refused = mutableRefusal.value
+        if (previous == null && refused == null) {
+            throw EngineException("The recovery key isn't ready yet. Try again in a moment.")
         }
+        if (config.externalAppOwner != null) {
+            // The next boot reads the app's credential, not the one stored here.
+            // The one re-key that works is moving refused rows to that owner.
+            if (refused?.kind != InitErrorKind.CREDENTIAL_OWNER_MISMATCH) {
+                throw EngineException(
+                    "This app supplies its own owner (externalAppOwner); re-key it there. Nothing was changed.",
+                )
+            }
+            return moveToExternalOwner(recoveryKey)
+        }
+        val previousOwnerId = previous?.ownerId ?: lock.withLock { store.getMeta(Store.OWNER_KEY) }
         // Keeping the profile is what keeps the stored profile marker valid for
         // both credentials while they are swapped: a crash between the writes
         // can never boot either phrase under the wrong derivation.
-        val profile = config.mnemonicIdentityProfile ?: previousProfile
+        val profile = config.mnemonicIdentityProfile ?: if (previous != null) previousProfile else lock.withLock { recordedProfile() }
         val next = try {
             IdentityDeriver.derive(recoveryKey ?: Bip39.generate(), profile)
         } catch (e: Exception) {
             throw EngineException("Invalid recovery key or phrase.")
         }
-        if (next.ownerId == previous.ownerId) {
-            throw EngineException("That is the current recovery key or phrase. Nothing was changed.")
+        val namesPrevious = next.ownerId == previousOwnerId || (
+            refused != null && recoveryKey != null &&
+                lock.withLock { derivations(recoveryKey) }.orEmpty().any { it.second.ownerId == previousOwnerId }
+            )
+        if (namesPrevious) {
+            throw EngineException(
+                if (refused != null) {
+                    "That recovery key or phrase belongs to this data; restore it with restoreAppOwner() instead. Nothing was changed."
+                } else {
+                    "That is the current recovery key or phrase. Nothing was changed."
+                },
+            )
         }
         val nextProfile =
             if (next.source == Identity.Source.RECOVERY_KEY) MnemonicIdentityProfile.SIMPLYSYNC_V1 else profile
-        if (closeOldOwner && config.mnemonicIdentityProfile == null && profile != nextProfile) {
+        // Refused: there is no old credential to retire or close with.
+        val close = previous != null && closeOldOwner
+        if (close && config.mnemonicIdentityProfile == null && profile != nextProfile) {
             throw EngineException(
                 "A legacy recovery phrase can only be re-keyed to a new phrase, not an sf1_ key. Nothing was changed.",
             )
         }
         // Secure storage and SQLite cannot share a transaction, so the order
         // below is what makes every crash point recover (docs/local-first/
-        // sync.md, "…my recovery phrase leaks?"):
+        // sync.md, "Owner switches and their crash windows"):
         //   1. retiring credential stored -> boot as the old owner; it names the
         //      current owner, so closePreviousAppOwner drops it.
-        //   2. delivery state reset       -> boot as the old owner with every
-        //      relay re-seeded under it (deduped). The re-key did not happen.
-        //   3. new credential stored      -> boot as the new owner on an already
-        //      reset database: the backfill re-seeds it, then the close runs.
+        //   2. `owner:rekeying` + delivery state reset -> boot as the old owner
+        //      (the stale key is dropped) with every relay re-seeded under it
+        //      (deduped). The re-key did not happen.
+        //   3. new credential stored -> boot finds `owner:rekeying` naming it
+        //      and adopts it over the kept rows, repeating the reset; the
+        //      backfill re-seeds the new owner, then the close runs.
         // All of it runs under the engine lock, which every seal, push record
         // and pull apply also takes, so no pass interleaves with the swap; a
         // request already in flight drops its result once the owner moved.
         val owner = lock.withLock {
             if (identity !== previous) throw EngineException("The owner changed during the re-key. Nothing was changed.")
-            if (closeOldOwner) {
+            if (close) {
                 // One slot: overwriting it would leave the earlier leaked owner open.
                 val pending = retiringIdentity()
-                if (pending != null && pending.ownerId != previous.ownerId) {
+                if (pending != null && pending.ownerId != previous!!.ownerId) {
                     throw EngineException(
                         "An earlier re-key is still closing the previous owner. " +
                             "Run closePreviousAppOwner() first. Nothing was changed.",
                     )
                 }
-                deps.secureStorage.setItem(retiringKey, previous.recoveryKey)
+                deps.secureStorage.setItem(retiringKey, previous!!.recoveryKey)
             }
             try {
+                store.markOwnerSwitch(Store.OWNER_REKEYING_KEY, next.ownerId)
                 store.resetOwnerSyncState()
                 deps.secureStorage.setItem(mnemonicKey, next.recoveryKey)
             } catch (e: Exception) {
@@ -483,22 +705,50 @@ class SyncEngine(
                 // one makes its late push mark or pull page drop, as after an
                 // import. Otherwise its mark would vouch for edits the reset
                 // just took out of the outbox and the backfill would skip them.
-                identity = previous.copy()
-                if (closeOldOwner) runCatching { deps.secureStorage.removeItem(retiringKey) }
+                identity = previous?.copy()
+                store.clearOwnerSwitch()
+                if (close) runCatching { deps.secureStorage.removeItem(retiringKey) }
                 throw e
             }
-            persistMnemonicProfile(nextProfile)
-            identityProfile = nextProfile
-            identity = next
-            AppOwner(next.ownerId, next.recoveryKey, next.relayAuth, next.mnemonic).also { appOwnerValue = it }
+            // One reset: under the lock nothing wrote since it, so the second
+            // reset TypeScript runs here would find nothing to drop.
+            store.setOwnerMarker(next.ownerId)
+            adopt(nextProfile, next)
+            appOwnerValue!!
         }
-        val closed = if (closeOldOwner) {
+        leaveRefusal()
+        val closed = if (close) {
             closePreviousAppOwner()
         } else {
             if (lock.withLock { transports }.isNotEmpty()) scope.launch { sync() }
             emptyList()
         }
-        return RekeyResult(owner, previous.ownerId, closed)
+        return RekeyResult(owner, previousOwnerId, closed)
+    }
+
+    // Under externalAppOwner, after a mismatch: keep the rows and move them to
+    // the owner the app supplies. No credential write, so no crash window: a
+    // stop before the marker boots refused again and the call is repeatable.
+    private suspend fun moveToExternalOwner(recoveryKey: String?): RekeyResult {
+        val (owner, previousOwnerId) = lock.withLock {
+            val previousOwnerId = store.getMeta(Store.OWNER_KEY)
+            val supplied = derivations(externalCredential().orEmpty())?.first()
+                ?: throw EngineException("The externalAppOwner credential is not a valid recovery key or phrase. Nothing was changed.")
+            if (recoveryKey != null) {
+                val requested = derivations(recoveryKey) ?: throw EngineException("Invalid recovery key or phrase.")
+                if (requested.none { it.second.ownerId == supplied.second.ownerId }) {
+                    throw EngineException(
+                        "Under externalAppOwner the data can only move to the owner the app supplies. Nothing was changed.",
+                    )
+                }
+            }
+            store.resetOwnerSyncState()
+            store.setOwnerMarker(supplied.second.ownerId)
+            adopt(supplied.first, supplied.second)
+            appOwnerValue!! to previousOwnerId
+        }
+        leaveRefusal()
+        return RekeyResult(owner, previousOwnerId, emptyList())
     }
 
     /**
@@ -603,21 +853,42 @@ class SyncEngine(
         if (fresh) backfillOutboxForNewRelay(base)
     }
 
-    private fun switchOwner(
+    // Switch to a different owner (restore, or reset to a fresh one): persist
+    // the credential, wipe local data, adopt the new identity. The `replacing`
+    // key lets a boot after a stop between the credential write and the wipe
+    // finish the wipe. Under externalAppOwner the next boot reads the app's
+    // credential, not this one, so the emptied database is left unmarked for
+    // that boot to claim.
+    private suspend fun switchOwner(
         recoveryKey: String,
         identity: Identity,
         profile: MnemonicIdentityProfile,
     ) {
         lock.withLock {
-            deps.secureStorage.setItem(mnemonicKey, recoveryKey)
-            store.wipeLocalData()
-            store.setMeta("legacyImported", "3")
-            persistMnemonicProfile(profile)
-            this.identity = identity
-            identityProfile = profile
-            appOwnerValue = AppOwner(identity.ownerId, identity.recoveryKey, identity.relayAuth, identity.mnemonic)
+            val external = config.externalAppOwner != null
+            if (!external) store.markOwnerSwitch(Store.OWNER_REPLACING_KEY, identity.ownerId)
+            try {
+                deps.secureStorage.setItem(mnemonicKey, recoveryKey)
+            } catch (e: Exception) {
+                store.clearOwnerSwitch()
+                throw e
+            }
+            store.replaceWithEmpty(if (external) null else identity.ownerId, profile.storageValue)
+            adopt(profile, identity)
             clock?.seed(0, 0)
             cache.refreshAll()
+        }
+        leaveRefusal()
+    }
+
+    // Under externalAppOwner the next boot reads the app's credential, so no
+    // credential this engine stores can resolve a refusal; only the app can.
+    private fun assertRecoverableHere() {
+        if (config.externalAppOwner != null) {
+            throw EngineException(
+                "This app supplies its own owner (externalAppOwner); supply the owner this data belongs to, " +
+                    "or call rekeyAppOwner() to move the data to the supplied owner. Nothing was changed.",
+            )
         }
     }
 
@@ -634,9 +905,13 @@ class SyncEngine(
      * separate secret (PBKDF2-SHA256, 600k iterations) instead. Files from
      * either mode import in the TypeScript engine too, except for an owner on
      * the legacy Evolu profile, whose phrase only Kotlin derives correctly.
+     *
+     * Throws the [SyncInitException] while boot is refused ([refusal]).
      */
     suspend fun exportDatabase(passphrase: String? = null): String {
         bootJob.join()
+        // A snapshot carries the owner's credential; a refused boot has none.
+        mutableRefusal.value?.let { throw it }
         val (plaintext, owner) = lock.withLock {
             val owner = identity ?: throw EngineException("The recovery key isn't ready yet. Try again in a moment.")
             val credentials = if (owner.source == Identity.Source.MNEMONIC &&
@@ -681,16 +956,22 @@ class SyncEngine(
      * imports, and secure storage is not touched.
      *
      * The credential lives in secure storage, outside the SQLite transaction:
-     * it is written first, and written back if the replacement fails. A crash
-     * between the two leaves the next launch on the backup's owner over the
-     * previous rows until the import is run again — the safe side, because the
-     * reverse order would boot the previous owner over the imported rows and
-     * its backfill would upload them under that owner.
+     * it is written first, after `owner:replacing`, and written back if the
+     * replacement fails. A crash between the two boots the backup's owner on
+     * an empty database until the import is run again — the safe side,
+     * because the reverse order would boot the previous owner over the
+     * imported rows and its backfill would upload them under that owner.
+     *
+     * Works while boot is refused ([refusal]); pass the file's secret
+     * explicitly. Under `externalAppOwner` only a backup of the supplied owner
+     * imports.
      */
     suspend fun importDatabase(file: String, recoveryKey: String? = null, passphrase: String? = null) {
         bootJob.join()
         val current = lock.withLock { identity }
-            ?: throw EngineException("The recovery key isn't ready yet. Try again in a moment.")
+        if (current == null && mutableRefusal.value == null) {
+            throw EngineException("The recovery key isn't ready yet. Try again in a moment.")
+        }
         val envelope = runCatching { json.decodeFromString(EncryptedEnvelopeV1.serializer(), file) }.getOrNull()
             ?.takeIf { it.isValid }
             ?: throw SnapshotCryptoException("invalidEnvelope")
@@ -700,7 +981,8 @@ class SyncEngine(
             if (passphrase.isNullOrEmpty()) throw EngineException("This backup is passphrase-protected.")
             withContext(Dispatchers.Default) { SnapshotCrypto.decryptStringWithPassphrase(passphrase, envelope) }
         } else {
-            val secret = recoveryKey ?: current.recoveryKey
+            val secret = recoveryKey ?: current?.recoveryKey
+                ?: throw EngineException("This backup needs its recovery key or phrase to restore.")
             // A phrase may name an owner on either profile; the file's visible
             // ownerId says which, and rejects a wrong credential before decrypting.
             val trimmed = secret.trim()
@@ -738,7 +1020,9 @@ class SyncEngine(
         }
         val nextProfile = if (next.source == Identity.Source.RECOVERY_KEY) MnemonicIdentityProfile.SIMPLYSYNC_V1 else profile
         val external = config.externalAppOwner != null
-        if (external && next.ownerId != current.ownerId) {
+        val supplied = if (!external) emptySet() else current?.let { setOf(it.ownerId) }
+            ?: lock.withLock { derivations(externalCredential().orEmpty()) }.orEmpty().map { it.second.ownerId }.toSet()
+        if (external && next.ownerId !in supplied) {
             // The next boot would read the app's credential, not the backup's,
             // and upload these rows under that owner.
             throw EngineException(
@@ -753,10 +1037,15 @@ class SyncEngine(
             val previousProfile = deps.secureStorage.getItem(mnemonicProfileKey)
             try {
                 if (!external) {
+                    // A boot after a stop between the credential write and the
+                    // replacement finds this key and empties the database rather
+                    // than run the backup's owner over the previous rows.
+                    // Not under externalAppOwner: boot ignores it there.
+                    store.markOwnerSwitch(Store.OWNER_REPLACING_KEY, next.ownerId)
                     deps.secureStorage.setItem(mnemonicKey, next.recoveryKey)
                     deps.secureStorage.setItem(mnemonicProfileKey, nextProfile.storageValue)
                 }
-                store.importSnapshot(snapshot, nextProfile.storageValue)
+                store.importSnapshot(snapshot, nextProfile.storageValue, next.ownerId)
             } catch (restoreError: Exception) {
                 if (!external) {
                     try {
@@ -769,6 +1058,7 @@ class SyncEngine(
                         )
                     }
                 }
+                store.clearOwnerSwitch()
                 throw restoreError
             }
             identity = next
@@ -781,6 +1071,7 @@ class SyncEngine(
             )
             cache.refreshAll()
         }
+        leaveRefusal()
         if (lock.withLock { transports }.isNotEmpty()) scope.launch { sync() }
         deps.reloadApp?.invoke()
     }
@@ -991,6 +1282,7 @@ class SyncEngine(
         expectedDeleted: Boolean = false,
     ): MutationResult {
         val outcome = lock.withLock {
+            mutableRefusal.value?.let { return@withLock MutationResult.Failure(it.message.orEmpty()) }
             val driver = store.driver ?: return@withLock MutationResult.Failure("Database not ready.")
             val (prepared, error) = prepareRow(
                 table, values, mode, expectedUpdatedAt, expectedDeleted)
@@ -1070,6 +1362,7 @@ class SyncEngine(
 
     private fun executeBatch(specs: List<BatchSpec>): BatchResult {
         val outcome = lock.withLock {
+            mutableRefusal.value?.let { return@withLock BatchResult.Failure(it.message.orEmpty()) }
             val driver = store.driver ?: return@withLock BatchResult.Failure("Database not ready.")
             val prepared = ArrayList<PreparedRow>(specs.size)
             for (spec in specs) {
@@ -1112,11 +1405,12 @@ class SyncEngine(
      * Reclaim tombstones only for a database that has never used a relay.
      * Durable relay history keeps this disabled after transports are detached:
      * without a cross-device deletion watermark, a long-offline peer could
-     * otherwise resurrect the row.
+     * otherwise resurrect the row. A refused boot purges nothing: the rows may
+     * be restored under their owner, whose peers can still resurrect them.
      */
     fun purgeDeleted(olderThanMs: Long = 30L * 24 * 60 * 60 * 1000): Int =
         lock.withLock {
-            if (transports.isNotEmpty() || store.hasRelayHistory()) 0
+            if (mutableRefusal.value != null || transports.isNotEmpty() || store.hasRelayHistory()) 0
             else store.purgeDeleted(olderThanMs, System.currentTimeMillis(), false)
         }
 
@@ -1180,7 +1474,8 @@ class SyncEngine(
      * Push the outbox, then pull + apply remote events. Concurrent callers coalesce
      * onto the in-flight run; a request that arrives mid-run schedules one more
      * cycle, so a write made just before `engine.sync()` is always pushed before
-     * the call resolves.
+     * the call resolves. While boot is refused ([refusal]) it returns without
+     * contacting any relay.
      */
     suspend fun sync() {
         val job = lock.withLock {
@@ -1215,6 +1510,8 @@ class SyncEngine(
     }
 
     private suspend fun runSync() {
+        // Refused: no relay request and no deferred replay until recovery.
+        if (mutableRefusal.value != null) return
         lock.withLock {
             val replayed = replayEligibleOpaquePage() + replayDueDeferred()
             if (replayed.isNotEmpty()) cache.refreshQueries(replayed)
