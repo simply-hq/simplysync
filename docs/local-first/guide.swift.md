@@ -100,7 +100,8 @@ let engine = createSync(deps)(appSchema, SyncEngineConfig(
     syncIntervalMs: 3000,                                   // poll cadence
     schemaVersion: 1))                                      // optional; default 1
 
-await engine.ready // resolves once the DB is open and the owner is loaded
+await engine.ready // resolves once boot settles; it never throws
+if let refusal = engine.getRefusal() { /* boot refused the saved key: see below */ }
 ```
 
 Keep `schemaVersion` at `1` for additive table and column changes. Only bump it
@@ -113,7 +114,9 @@ changing a type — is covered in [Schema evolution](./schema.md).
 
 On first run the engine mints a new owner (a fresh 12-word recovery phrase,
 stored via `secureStorage`). On later runs it loads the existing one — including
-an `sf1_` key, which still derives.
+an `sf1_` key, which still derives. When the saved key can't be trusted, boot
+refuses instead of minting: see
+[When boot refuses the recovery key](#when-boot-refuses-the-recovery-key).
 
 ### Platform drivers
 
@@ -270,6 +273,75 @@ Surface `owner.recoveryKey` so the user can save it. It is the
 **only** thing that can decrypt their data — lose it and the data is unrecoverable
 by design. The engine keeps it in the Keychain, never in plain SQLite.
 
+### When boot refuses the recovery key
+
+> **Behaviour change.** Earlier Swift builds minted a new owner over an
+> unreadable stored key or an invalid `externalAppOwner`, and adopted a
+> database's rows under whatever key they found.
+
+Boot refuses, rather than minting a new owner over this device's data, when
+the saved credential can't be trusted. Nothing is written to the Keychain and
+no relay is contacted. `ready` still resolves (it never throws in Swift); the
+refusal is then on the engine as one of four `EngineError` cases, whose `kind`
+is the name every engine uses:
+
+| Case (`kind`) | What happened | Offer |
+| --- | --- | --- |
+| `.invalidStoredCredential` | The saved key is corrupted or truncated | Enter the phrase, or start a new key and keep the data |
+| `.missingStoredCredential` | The saved key is gone but the data is here (Keychain not restored with a device backup, a renamed `name`, a Keychain still locked before first unlock) | Same |
+| `.credentialOwnerMismatch` | The saved key belongs to a different owner than the data | Same |
+| `.invalidExternalCredential` | Your `externalAppOwner` doesn't parse | Fix what your app supplies |
+
+Read it with `engine.getRefusal()` (any thread, right after `await
+engine.ready`) or observe the `@Published` `engine.refusal` in SwiftUI;
+`lastError` carries the same message. Each recovery call clears it.
+
+```swift
+// In your root view: a recovery screen instead of the app.
+if let refusal = engine.refusal {
+    RecoveryView(message: refusal.description) // never shows the credential
+}
+
+// "Enter your recovery phrase": the phrase this data belongs to is adopted
+// without wiping anything or contacting a relay. Another owner's phrase is an
+// ordinary restore (relay check, then wipe and pull).
+try await engine.restoreAppOwner(phrase)
+
+// "Start a new key and keep this data": the rows move to a new owner and are
+// re-uploaded under it. The old owner can't be closed (its key is gone), so
+// `closed` is empty and `previousOwnerId` names the owner the rows had.
+let result = try await engine.rekeyAppOwner()
+showRecoveryPhrase(result.owner.recoveryKey)
+```
+
+The TodoList SwiftUI demo shows both actions (`RefusedRecoveryView` in
+`apps/todolist/swift/SimplySyncDemo/Views.swift`). UX for the recovery screen:
+
+- Say what happened in plain words and that nothing was deleted. Put the
+  phrase field first; most users who see this still have their phrase.
+- Label the second action by its outcome ("Start a new key and keep my data")
+  and confirm it: the owner's other devices stay on the old key, and edits
+  made here no longer reach them.
+- While the screen is up, local rows still read (`liveQuery`, `loadQuery`,
+  `getQueryRows`), so you can show the data. Writes return `.failure` with the
+  refusal message, `exportDatabase` throws it, `purgeDeleted` returns `0`,
+  `sync()` and polling contact no relay, `appOwner` is `nil`, and
+  `closePreviousAppOwner()` returns `[]`.
+- `resetAppOwner(force: true)` (empty database, new owner; without `force` it
+  throws `.resetUnsafe`) and `importDatabase(file, recoveryKey:)` also work from
+  here, for "start over" and "I have a backup file".
+
+Under `externalAppOwner` the app owns the credential, so only the app can fix a
+refusal: supply the owner the data belongs to, or, after a
+`.credentialOwnerMismatch`, call `rekeyAppOwner()` to move the data to the owner
+you now supply. `restoreAppOwner` and `resetAppOwner` throw
+`.ownerSuppliedByApp` there. The full rules are in
+[Identity at boot](./sync.md#identity-at-boot).
+
+A credential write that does not read back from the Keychain (a locked
+Keychain fails silently) throws `.credentialNotSaved` from restore and reset,
+and fails a first-run boot, changing nothing.
+
 ### Restore on a new device
 
 Boot with the saved secret and sync from scratch:
@@ -365,6 +437,8 @@ if result.closed.contains(where: { $0.outcome == .pending || $0.outcome == .fail
 - Throws `EngineError.rekeyRefused`, changing nothing, under
   `externalAppOwner`, for an invalid or current credential, or while an earlier
   re-key's close is still pending.
+- After a refused boot it starts a new owner that keeps the rows; see
+  [When boot refuses the recovery key](#when-boot-refuses-the-recovery-key).
 
 Re-keying cannot recall data someone already pulled with the old phrase, and
 blob chunks are not migrated. See
@@ -410,8 +484,8 @@ credential are as they were.
 The credential lives in the Keychain, outside the SQLite transaction. The
 import writes it first, then replaces the database in one transaction, and
 writes the old credential back if that transaction fails. A crash between the
-two can still leave the next launch on the backup's owner over the previous
-data; running the import again completes it.
+two boots the backup's owner on an emptied database; running the import again
+completes it.
 
 - Under `externalAppOwner` the app owns the credential: only a backup of that
   same owner imports, and secure storage is not touched.
@@ -490,6 +564,9 @@ phrase without typing it.
   refresh-on-change) works the same way.
 - **`LiveQuery` / `ObservableObject`, not hooks.** SwiftUI observes `LiveQuery.rows`
   and `engine.syncState` instead of `useQuery` / `useSyncState`.
+- **`ready` never throws.** A boot that refuses the recovery key still
+  resolves `ready`; read `engine.refusal` / `getRefusal()` instead of catching
+  a `SyncInitError`. It stays resolved after recovery, and the refusal clears.
 - **Blobs are kit-level, caller-managed** (as in TypeScript): `Blob.encrypt` /
   `decryptChunk` / `decrypt` and `RelayClient.putBlob` / `hasBlob` / `getBlob`.
   Storing the manifest, queueing uploads and caching chunks is the app's job.

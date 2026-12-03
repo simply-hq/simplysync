@@ -112,7 +112,47 @@ operators) observe without any code change on their side.
   instead of the new owner over the previous rows; under `externalAppOwner`,
   `importDatabase` accepts only a backup of the supplied owner; `restoreAppOwner`
   and `resetAppOwner` wait for boot to finish; `RekeyResult.previousOwnerId`
-  is `string | null`. Swift and Kotlin still fall through until ported.
+  is `string | null`. Swift followed (next entry); Kotlin still falls
+  through until ported.
+- **Behaviour change (Swift engine) — handle this before upgrading:** boot
+  follows the same [Identity at boot](docs/local-first/sync.md#identity-at-boot)
+  rules. Where it used to mint a new owner over an unreadable stored
+  credential, adopt a database's rows under whatever valid credential it
+  found, or mint over an invalid `externalAppOwner`, it now refuses: nothing
+  is written to the Keychain and no relay is contacted. `ready` still
+  resolves (it cannot throw); check `engine.refusal` (`@Published`) or
+  `engine.getRefusal()` after it. The refusal is one of four new `EngineError`
+  cases, `.invalidStoredCredential`, `.missingStoredCredential`,
+  `.credentialOwnerMismatch` and `.invalidExternalCredential`, whose `kind`
+  is the cross-engine name; `lastError` carries the same message. Offer
+  `restoreAppOwner(phrase)` (the data's own phrase keeps every row, no relay
+  check) or `rekeyAppOwner()` (a new key that keeps the data);
+  `resetAppOwner(force: true)` and `importDatabase` also work. Local reads
+  keep working while refused; writes return `.failure`, `exportDatabase`
+  throws the refusal, `purgeDeleted` returns `0`, and `sync()` and polling
+  contact no relay. See
+  [Client API (Swift) → When boot refuses the recovery key](docs/local-first/guide.swift.md#when-boot-refuses-the-recovery-key);
+  the TodoList SwiftUI demo shows the recovery screen. Also:
+  - Healthy installs gain the device-local `_sync_meta` key `owner:id` on the
+    first boot after upgrading (plus `owner:replacing` / `owner:rekeying`
+    during an owner switch); none of them travel in snapshots. A credential
+    stored in a non-canonical spelling is rewritten canonically after boot
+    adopts it.
+  - A restore, reset or import interrupted after its credential write now
+    boots into an emptied database instead of the new owner over the
+    previous rows.
+  - Every credential write is read back. Restore and reset throw the new
+    `EngineError.credentialNotSaved` when it does not stick (they used to
+    wipe and continue), a re-key throws `.rekeyRefused` and keeps the current
+    owner, and a first-run boot fails instead of running an owner it could
+    not save.
+  - `restoreAppOwner` and `resetAppOwner` wait for boot to finish.
+  - Relay history now includes `epoch:` keys, as in TypeScript (tombstone
+    purge stays refused on a database that has only those).
+  - Source-breaking: `RekeyResult.previousOwnerId` is `String?`; the new
+    `EngineError` cases (also `.ownerSuppliedByApp`, thrown by restore and
+    reset while refused under `externalAppOwner`) break an exhaustive
+    `switch` over `EngineError` without a `default`.
 - **Behaviour change:** every engine boot mints a fresh random device id
   instead of reusing one from secure storage. A persisted id was copied by
   device backups and phone migrations, so two clones could mint the same HLC
@@ -151,13 +191,18 @@ operators) observe without any code change on their side.
 
 ### Fixed
 
+- Swift engine: an `externalAppOwner` credential that does not parse no longer
+  falls through to the mint path, which overwrote a valid credential in the
+  Keychain and adopted a new owner over the local rows. Boot refuses it with
+  `EngineError.invalidExternalCredential` and writes nothing.
 - A `rekeyAppOwner()` whose new-credential write fails no longer loses unsent
   edits. The old owner stays current, as before, but a push already in flight
   when the delivery state was reset could still record itself on the reset
   outbox. That record made the backfill treat the relay as seeded, so edits the
   reset had dropped from the outbox never reached it, while sync reported
-  `Synced`. TypeScript and Kotlin engines. Swift is not affected: its
-  credential write cannot fail.
+  `Synced`. TypeScript and Kotlin engines. Swift is not affected: it now reads
+  the write back, and on a failure bumps its owner generation, which drops
+  such a record.
 - Tombstone purge (`purgeDeleted`, and `purgeRows` in TypeScript) stays
   refused after `rekeyAppOwner()` in a database that has synced. The re-key
   cleared every per-relay key the guard reads, so with no relay configured
