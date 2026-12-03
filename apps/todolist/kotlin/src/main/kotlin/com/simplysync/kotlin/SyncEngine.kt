@@ -147,6 +147,15 @@ class SyncEngine(
     }
 
     private fun loadIdentity() {
+        // An app-supplied credential that does not parse is a bug in the app,
+        // not "no credential": minting here would overwrite the stored one.
+        config.externalAppOwner?.let { external ->
+            if (runCatching { IdentityDeriver.derive(external.recoveryKey) }.isFailure) {
+                throw EngineException(
+                    "The externalAppOwner credential is not a valid recovery key or phrase. Nothing was changed.",
+                )
+            }
+        }
         var secret = config.externalAppOwner?.recoveryKey ?: deps.secureStorage.getItem(mnemonicKey)
         // A new owner gets the human format (parity with the TS engine): a
         // phrase is what a user can actually write down. `sf1_` stays readable
