@@ -403,8 +403,10 @@ keeps it in the platform secret store.
 
 ### When boot refuses the recovery key
 
-> **Behaviour change (TypeScript engine).** Swift and Kotlin still mint a new
-> owner in these cases until they are ported.
+> **Behaviour change.** Every engine now refuses in these cases; the
+> [Swift](./guide.swift.md#when-boot-refuses-the-recovery-key) and
+> [Kotlin](./guide.kotlin.md#when-boot-refuses-the-recovery-key) guides cover
+> how each one reports it.
 
 Boot refuses, rather than minting a new owner over this device's data, when
 the saved credential can't be trusted. Nothing is written to secure storage
