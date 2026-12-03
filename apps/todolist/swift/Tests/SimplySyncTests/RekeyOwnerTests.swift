@@ -508,6 +508,7 @@ final class OwnerRelay {
     private let lock = NSLock()
     private var owners: [String: Owner] = [:]
     private var closes: [String] = []
+    private var requests = 0
     private var isOffline = false
     private var hold: DispatchSemaphore?
     private var held = 0
@@ -522,6 +523,8 @@ final class OwnerRelay {
         set { lock.withLock { isOffline = newValue } }
     }
     var closeCalls: [String] { lock.withLock { closes } }
+    /// Every request that reached this relay, of any kind.
+    var requestCount: Int { lock.withLock { requests } }
     var heldPushes: Int { lock.withLock { held } }
     /// Park every push until `releasePushes()`.
     var holdPushes: Bool {
@@ -547,6 +550,7 @@ final class OwnerRelay {
     private struct PullBody: Encodable { let events: [SyncEnvelope]; let nextCursor: String }
 
     func handle(_ request: URLRequest, body: Data) throws -> (Int, Data) {
+        lock.withLock { requests += 1 }
         let isPush = request.httpMethod == "POST" && request.url?.path == "/v1/events"
         if isPush, let gate = lock.withLock({ () -> DispatchSemaphore? in
             if hold != nil { held += 1 }
