@@ -112,8 +112,7 @@ operators) observe without any code change on their side.
   instead of the new owner over the previous rows; under `externalAppOwner`,
   `importDatabase` accepts only a backup of the supplied owner; `restoreAppOwner`
   and `resetAppOwner` wait for boot to finish; `RekeyResult.previousOwnerId`
-  is `string | null`. Swift followed (next entry); Kotlin still falls
-  through until ported.
+  is `string | null`. Swift and Kotlin followed (next entries).
 - **Behaviour change (Swift engine) — handle this before upgrading:** boot
   follows the same [Identity at boot](docs/local-first/sync.md#identity-at-boot)
   rules. Where it used to mint a new owner over an unreadable stored
@@ -163,6 +162,37 @@ operators) observe without any code change on their side.
     `EngineError` cases (also `.ownerSuppliedByApp`, thrown by restore and
     reset while refused under `externalAppOwner`) break an exhaustive
     `switch` over `EngineError` without a `default`.
+- **Behaviour change (Kotlin engine) — handle this before upgrading:** boot
+  applies the same [Identity at boot](docs/local-first/sync.md#identity-at-boot)
+  rules. It no longer mints a new owner over a stored credential that does not
+  parse, over a missing credential when the database already holds an owner's
+  rows or relay history (Android Auto Backup restoring the database but not
+  the Keystore is the common case), or keeps rows under a credential of
+  another owner. `ready()` now throws `SyncInitException` (an
+  `EngineException` with `kind: InitErrorKind`; `kind.value` is
+  `invalidStoredCredential`, `missingStoredCredential`,
+  `credentialOwnerMismatch` or `invalidExternalCredential`), and the new
+  `engine.refusal` flow holds it. Nothing is written to secure storage
+  (including the profile marker) and no relay is contacted; local reads keep
+  working, writes return `MutationResult.Failure`, `exportDatabase` throws,
+  purge and sync do nothing. Offer `restoreAppOwner(phrase)` (the data's own
+  phrase keeps every row, no relay check) or `rekeyAppOwner()` (a new key that
+  keeps the data); `resetAppOwner(force = true)` and `importDatabase` also
+  work. Each finishes the skipped boot in place, clears `refusal`, and
+  `ready()` then returns normally. See
+  [Client API (Kotlin) → When boot refuses the recovery key](docs/local-first/guide.kotlin.md#when-boot-refuses-the-recovery-key).
+  Healthy installs, including legacy `EVOLU_LEGACY_V1` ones, keep booting:
+  the first boot writes the device-local `owner:id`, and a phrase is checked
+  under both mnemonic profiles, so a lost or stale profile marker is repaired
+  rather than refused. Source-incompatible: `RekeyResult.previousOwnerId` is
+  `String?`. Related changes: a restore, reset or import interrupted after its
+  credential write boots into an emptied database instead of the new owner
+  over the previous rows; `restoreAppOwner` and `resetAppOwner` wait for boot;
+  `EngineException` is now `open`. A `SecureStorage.getItem` that throws stays
+  a plain boot failure (no `kind`, nothing written, `ready()` returns with no
+  owner); adapters must throw, not return `null`, when the store is locked
+  (Android Direct Boot) or unavailable, and the new `engine.retryBoot()` re-runs
+  boot in place once it is usable.
 - **Behaviour change:** every engine boot mints a fresh random device id
   instead of reusing one from secure storage. A persisted id was copied by
   device backups and phone migrations, so two clones could mint the same HLC
@@ -205,6 +235,9 @@ operators) observe without any code change on their side.
   falls through to the mint path, which overwrote a valid credential in the
   Keychain and adopted a new owner over the local rows. Boot refuses it with
   `EngineError.invalidExternalCredential` and writes nothing.
+- Kotlin engine: an invalid `externalAppOwner` credential no longer falls
+  through to the stored credential and mints a new owner over it,
+  overwriting that credential in secure storage.
 - A `rekeyAppOwner()` whose new-credential write fails no longer loses unsent
   edits. The old owner stays current, as before, but a push already in flight
   when the delivery state was reset could still record itself on the reset
