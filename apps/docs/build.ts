@@ -162,12 +162,12 @@ const SEARCH_DIALOG = `<dialog class="search-dialog" aria-label="Search the docs
 const SEARCH_SCRIPT = `<script>(function(){
   var dialog=document.querySelector('.search-dialog');if(!dialog)return;
   var input=dialog.querySelector('input'),list=dialog.querySelector('.search-results'),index=null,loading=null,hits=[],active=0;
-  function load(){if(index)return Promise.resolve(index);if(!loading)loading=fetch('search.json').then(function(r){return r.json()}).then(function(data){index=data.map(function(e){return{p:e.p,t:e.t,u:e.u,x:e.x,lt:e.t.toLowerCase(),lx:e.x.toLowerCase()}});return index});return loading}
+  function load(){if(index)return Promise.resolve(index);if(!loading)loading=fetch('search.json').then(function(r){if(!r.ok)throw new Error(String(r.status));return r.json()}).then(function(data){index=data.map(function(e){return{p:e.p,t:e.t,u:e.u,x:e.x,lt:e.t.toLowerCase(),lx:e.x.toLowerCase()}});return index}).catch(function(){loading=null;list.innerHTML='<p class="search-empty">Search could not load. Check your connection and try again.</p>';return null});return loading}
   function esc(s){return s.replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
   function mark(text,re){var out='',last=0;text.replace(re,function(m,i){out+=esc(text.slice(last,i))+'<mark>'+esc(m)+'</mark>';last=i+m.length;return m});return out+esc(text.slice(last))}
   function snippet(e,terms){var at=-1;terms.forEach(function(t){var i=e.lx.indexOf(t);if(i>=0&&(at<0||i<at))at=i});if(at<0)at=0;var start=Math.max(0,at-50);var s=e.x.slice(start,start+170);return(start>0?'…':'')+s+(start+170<e.x.length?'…':'')}
   function select(i){var items=list.querySelectorAll('.search-hit');if(!items.length)return;active=(i+items.length)%items.length;items.forEach(function(el,n){var on=n===active;el.classList.toggle('active',on);el.setAttribute('aria-selected',String(on))});items[active].scrollIntoView({block:'nearest'})}
-  function run(){var q=input.value.trim().toLowerCase();if(!q||!index){list.innerHTML='';hits=[];return}
+  function run(){var q=input.value.trim().toLowerCase();if(!index)return;if(!q){list.innerHTML='';hits=[];return}
     var terms=q.split(/\\s+/).filter(Boolean);var re=new RegExp(terms.map(function(t){return t.replace(/[.*+?^$()|[\\]\\\\{}]/g,'\\\\$&')}).join('|'),'gi');
     hits=index.filter(function(e){return terms.every(function(t){return e.lt.indexOf(t)>=0||e.lx.indexOf(t)>=0})}).map(function(e,n){return{e:e,n:n,s:terms.every(function(t){return e.lt.indexOf(t)>=0})?0:1}}).sort(function(a,b){return a.s-b.s||a.n-b.n}).slice(0,30).map(function(h){return h.e});
     if(!hits.length){list.innerHTML='<p class="search-empty">No results for “'+esc(input.value.trim())+'”</p>';return}
