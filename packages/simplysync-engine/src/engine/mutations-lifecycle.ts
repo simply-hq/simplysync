@@ -20,6 +20,10 @@ import {
   type Id,
   type SqliteBoolean,
 } from "../type.js";
+import {
+  SyncInitError,
+  type InitErrorKind,
+} from "../engine-types.js";
 import type {
   AppOwner,
   BatchResult,
@@ -60,6 +64,12 @@ export function createMutations(
   schemaVersion: number = SYNC_SCHEMA_VERSION,
   maxEventBytes: number = 256 * 1024,
 ) {
+  // The driver is open before boot settles the identity, so a write must also
+  // wait for that: until then it could land in a database whose credential
+  // boot is about to refuse.
+  const writeBlocked = (): string | null =>
+    state.refusal?.message ?? (state.schemaReady ? null : "Database not ready.");
+
   // Reject a write whose encrypted event would exceed the relay's per-event cap
   // AT WRITE TIME, so it never enters the outbox. Otherwise the relay 413s it on
   // every push and it head-of-line-blocks every later write behind it (a
@@ -256,8 +266,8 @@ export function createMutations(
     options?: MutationOptions,
   ): MutationResult => {
     const { driver } = state;
-    if (!driver)
-      return { ok: false, error: { message: "Database not ready." } };
+    const blocked = writeBlocked();
+    if (blocked || !driver) return { ok: false, error: { message: blocked ?? "Database not ready." } };
 
     const prep = prepareRow(
       table,
@@ -333,8 +343,8 @@ export function createMutations(
     options?: MutationOptions,
   ): BatchResult => {
     const { driver } = state;
-    if (!driver)
-      return { ok: false, error: { message: "Database not ready." } };
+    const blocked = writeBlocked();
+    if (blocked || !driver) return { ok: false, error: { message: blocked ?? "Database not ready." } };
 
     const prepared: PreparedRow[] = [];
     for (const op of ops) {
@@ -451,58 +461,108 @@ export function createLifecycle(
     return identity;
   };
 
-  // Load a valid persisted credential or create-and-persist a fresh mnemonic.
-  const ensureIdentity = async (): Promise<LocalFirstIdentity> => {
-    const existing = await deps.secureStorage.getItem(mnemonicKey);
-    const existingIdentity = await tryDeriveIdentity(existing);
-    if (existingIdentity) {
-      // Persist the protocol-normalized spelling (trimmed native key or
-      // normalized mnemonic) so every later boot sees one canonical value.
-      if (existing !== existingIdentity.recoveryKey) {
-        await deps.secureStorage.setItem(
-          mnemonicKey,
-          existingIdentity.recoveryKey,
-        );
-      }
-      return existingIdentity;
-    }
-    const fresh = createMnemonic();
-    const freshIdentity = await deriveIdentity(fresh);
-    await deps.secureStorage.setItem(mnemonicKey, freshIdentity.recoveryKey);
-    return freshIdentity;
+  const externalCredential = (): string | undefined =>
+    config.externalAppOwner
+      ? config.externalAppOwner.recoveryKey ??
+        config.externalAppOwner.mnemonic ??
+        ""
+      : undefined;
+
+  // Messages name the condition and the way out; never the credential.
+  const refusalMessages: Record<InitErrorKind, string> = {
+    invalidStoredCredential:
+      "The saved recovery key can't be read. Nothing was changed. Enter the recovery key or phrase, or start a new one that keeps this device's data.",
+    missingStoredCredential:
+      "This device's data belongs to an owner whose recovery key is missing from secure storage. Nothing was changed. Enter the recovery key or phrase, or start a new one that keeps this device's data.",
+    credentialOwnerMismatch:
+      "The recovery key belongs to a different owner than this device's data. Nothing was changed. Enter the recovery key or phrase for this data, or start a new one that keeps it.",
+    invalidExternalCredential:
+      "The externalAppOwner credential is not a valid recovery key or phrase. Nothing was changed.",
+  };
+  const refuse = (kind: InitErrorKind): never => {
+    const refusal = new SyncInitError(kind, refusalMessages[kind]);
+    state.refusal = refusal;
+    throw refusal;
   };
 
-  const loadIdentity = async (): Promise<void> => {
-    const externalRecoveryKey =
-      config.externalAppOwner?.recoveryKey ??
-      config.externalAppOwner?.mnemonic;
-    state.identity =
-      (await tryDeriveIdentity(externalRecoveryKey)) ??
-      (await ensureIdentity());
-    state.appOwnerValue = appOwnerFromIdentity(state.identity);
-    // A fresh device id every boot, never persisted. A persisted id is cloned
-    // by device backups and phone migrations, and two clones stamping the same
-    // millis+counter mint the same event id — which relays dedupe, silently
-    // dropping one edit. The id only breaks HLC ties; the persisted high-water
-    // mark keeps this boot's stamps above the last one's. Installs still hold
-    // the legacy `<name>:deviceId` item; it is left in place so a downgrade
-    // keeps working.
-    const bytes = new Uint8Array(8);
-    globalThis.crypto.getRandomValues(bytes);
-    state.deviceId = base64UrlEncode(bytes);
+  // The boot decision table (docs/local-first/sync.md, "Identity at boot").
+  // Runs with the schema in place; every refusal happens before any write.
+  const resolveIdentity = async (): Promise<LocalFirstIdentity> => {
+    const marker = store.ownerMarker();
+    const external = externalCredential();
+    if (external !== undefined) {
+      const identity = await tryDeriveIdentity(external);
+      if (!identity) return refuse("invalidExternalCredential");
+      if (marker.owner !== null && marker.owner !== identity.ownerId) {
+        return refuse("credentialOwnerMismatch");
+      }
+      store.setOwnerMarker(identity.ownerId);
+      return identity;
+    }
+    const stored = await deps.secureStorage.getItem(mnemonicKey);
+    if (!stored) {
+      if (marker.owner !== null || store.holdsOwnerData()) {
+        return refuse("missingStoredCredential");
+      }
+      // First run. Credential before marker: a stop between them boots this
+      // credential over an empty, unmarked database, which adopts it.
+      const fresh = await deriveIdentity(createMnemonic());
+      await deps.secureStorage.setItem(mnemonicKey, fresh.recoveryKey);
+      store.setOwnerMarker(fresh.ownerId);
+      return fresh;
+    }
+    const identity = await tryDeriveIdentity(stored);
+    if (!identity) return refuse("invalidStoredCredential");
+    if (marker.owner !== identity.ownerId) {
+      if (marker.replacing === identity.ownerId) {
+        // Restore, reset or import stopped after saving the credential and
+        // before replacing the rows. The user confirmed that replacement;
+        // finish it rather than run the new owner over the old owner's rows
+        // and delivery state. An interrupted import is re-run by the user.
+        store.replaceWithEmpty(identity.ownerId);
+      } else if (marker.rekeying === identity.ownerId) {
+        // A re-key stopped after saving the credential. Its reset already
+        // ran; repeat it to drop anything a pass wrote around the crash.
+        store.resetOwnerSyncState();
+      } else if (marker.owner !== null) {
+        return refuse("credentialOwnerMismatch");
+      }
+    }
+    store.setOwnerMarker(identity.ownerId);
+    // Persist the protocol-normalized spelling (trimmed native key or
+    // normalized mnemonic) so every later boot sees one canonical value.
+    if (stored !== identity.recoveryKey) {
+      await deps.secureStorage.setItem(mnemonicKey, identity.recoveryKey);
+    }
+    return identity;
+  };
+
+  const adopt = (identity: LocalFirstIdentity): void => {
+    state.identity = identity;
+    state.appOwnerValue = appOwnerFromIdentity(identity);
+    state.appOwnerPromise = Promise.resolve(state.appOwnerValue);
   };
 
   // Switch to a different owner (restore an existing key/phrase, or reset to a
   // fresh one): persist the credential, wipe local data, adopt the new identity,
   // and re-point the cached appOwner promise. Callers handle reload (and any
-  // post-switch sync) themselves.
+  // post-switch sync) themselves. The `replacing` marker lets a boot after a
+  // stop between the credential write and the wipe finish the wipe. Under
+  // externalAppOwner the next boot reads the app's credential, not this one,
+  // so the emptied database is left unmarked for that boot to claim.
   const switchOwner = async (derived: LocalFirstIdentity): Promise<void> => {
-    await deps.secureStorage.setItem(mnemonicKey, derived.recoveryKey);
-    store.wipeLocalData();
-    state.identity = derived;
-    state.appOwnerValue = appOwnerFromIdentity(derived);
-    state.appOwnerPromise = Promise.resolve(state.appOwnerValue);
+    const external = config.externalAppOwner != null;
+    if (!external) store.markOwnerSwitch("replacing", derived.ownerId);
+    try {
+      await deps.secureStorage.setItem(mnemonicKey, derived.recoveryKey);
+    } catch (caught) {
+      store.clearOwnerSwitch();
+      throw caught;
+    }
+    store.replaceWithEmpty(external ? null : derived.ownerId);
+    adopt(derived);
     queryCache.refreshQueries(Object.keys(schema));
+    await leaveRefusal();
   };
 
   // close() can run before init finishes, so init checks `closed` before it
@@ -516,16 +576,75 @@ export function createLifecycle(
     removeActivityListeners = null;
   };
 
+  // Background work a booted engine runs: the first sync, polling, a pending
+  // re-key close, and the web focus/online listeners. A refused boot skips it
+  // until a recovery call adopts an owner.
+  const startBackground = (): void => {
+    if (closed) return;
+    if (state.transports.length > 0) {
+      void relay.sync().catch(() => undefined);
+      relay.startPolling();
+      // Finish a re-key's close that a crash or an unreachable relay left
+      // pending. Explicit-only mode leaves that to the app.
+      if (config.autoSync !== false) {
+        void closePreviousAppOwner().catch(() => undefined);
+      }
+    }
+    // Sync promptly when the app regains focus / connectivity (web).
+    const target = globalThis as unknown as {
+      addEventListener?: (t: string, cb: () => void) => void;
+      removeEventListener?: (t: string, cb: () => void) => void;
+    };
+    if (typeof target.addEventListener === "function") {
+      const onActive = () => {
+        if (state.transports.length > 0)
+          void relay.sync().catch(() => undefined);
+      };
+      const events = ["online", "focus", "visibilitychange"];
+      for (const event of events) target.addEventListener(event, onActive);
+      removeActivityListeners = () => {
+        for (const event of events)
+          target.removeEventListener?.(event, onActive);
+      };
+    }
+  };
+
+  // A recovery call adopted an owner on a refused engine: finish the boot it
+  // skipped. `ready` stays rejected; everything else now works.
+  const leaveRefusal = async (): Promise<void> => {
+    if (!state.refusal) return;
+    state.refusal = null;
+    state.setError(null);
+    await relay.replayDeferredAtBoot();
+    queryCache.refreshQueries(Object.keys(schema));
+    startBackground();
+  };
+
   const init = async (): Promise<void> => {
     try {
-      // Open the DB and derive identity while `driver` is still null, so any
-      // query that renders during these awaits safely returns []. Only expose
-      // the driver after the schema exists — assignment + ensureSchema are
-      // synchronous and adjacent, so no query can run against missing tables.
+      // The identity decision reads the database (its owner marker), so the
+      // schema is created first. Assignment + ensureSchema are synchronous
+      // and adjacent, so no query can run against missing tables; writes
+      // wait for `schemaReady`, set only once the identity is settled.
       const sqlite = await deps.createSqliteDriver(config.name);
-      await loadIdentity();
       state.driver = sqlite;
       store.ensureSchema();
+      // A fresh device id every boot, never persisted. A persisted id is
+      // cloned by device backups and phone migrations, and two clones stamping
+      // the same millis+counter mint the same event id — which relays dedupe,
+      // silently dropping one edit. The id only breaks HLC ties; the persisted
+      // high-water mark keeps this boot's stamps above the last one's.
+      // Installs still hold the legacy `<name>:deviceId` item; it is left in
+      // place so a downgrade keeps working.
+      const bytes = new Uint8Array(8);
+      globalThis.crypto.getRandomValues(bytes);
+      state.deviceId = base64UrlEncode(bytes);
+      let identity: LocalFirstIdentity | null = null;
+      try {
+        identity = await resolveIdentity();
+      } catch (caught) {
+        if (!(caught instanceof SyncInitError)) throw caught;
+      }
       // Seed the HLC clock from its persisted high-water mark BEFORE replaying
       // deferred events. Replay calls clock.observeHlc, which compares against
       // — and can persist — state.hlcTime; if that is still 0, a replayed
@@ -534,42 +653,39 @@ export function createLifecycle(
       // silent lost update under LWW). Seeding first keeps the mark monotonic.
       ({ time: state.hlcTime, counter: state.hlcCounter } =
         store.clockHighWaterMark());
+      if (!identity) {
+        // Refused: local rows stay readable for an "export what you can"
+        // screen; nothing is replayed, written or synced.
+        state.schemaReady = true;
+        queryCache.refreshQueries(Object.keys(schema));
+        throw state.refusal;
+      }
+      // Not `adopt`: the `appOwner` getter may already hold a promise of this
+      // boot's owner, and React's `use()` needs that reference kept.
+      state.identity = identity;
+      state.appOwnerValue = appOwnerFromIdentity(identity);
       await relay.replayDeferredAtBoot();
       state.schemaReady = true;
       // hydrate any active queries created before init finished
       queryCache.refreshQueries(Object.keys(schema));
-      if (state.transports.length > 0) {
-        void relay.sync().catch(() => undefined);
-        relay.startPolling();
-        // Finish a re-key's close that a crash or an unreachable relay left
-        // pending. Explicit-only mode leaves that to the app.
-        if (config.autoSync !== false) {
-          void closePreviousAppOwner().catch(() => undefined);
-        }
-      }
-      // Sync promptly when the app regains focus / connectivity (web).
-      const target = globalThis as unknown as {
-        addEventListener?: (t: string, cb: () => void) => void;
-        removeEventListener?: (t: string, cb: () => void) => void;
-      };
-      if (!closed && typeof target.addEventListener === "function") {
-        const onActive = () => {
-          if (state.transports.length > 0)
-            void relay.sync().catch(() => undefined);
-        };
-        const events = ["online", "focus", "visibilitychange"];
-        for (const event of events) target.addEventListener(event, onActive);
-        removeActivityListeners = () => {
-          for (const event of events)
-            target.removeEventListener?.(event, onActive);
-        };
-      }
+      startBackground();
     } catch (caught) {
       state.setError({
         type: "InitError",
         message: caught instanceof Error ? caught.message : String(caught),
+        ...(caught instanceof SyncInitError ? { kind: caught.kind } : {}),
       });
       throw caught;
+    }
+  };
+
+  // Under externalAppOwner the next boot reads the app's credential, so no
+  // credential this engine stores can resolve a refusal; only the app can.
+  const assertRecoverableHere = (): void => {
+    if (config.externalAppOwner != null) {
+      throw new Error(
+        "This app supplies its own owner (externalAppOwner); supply the owner this data belongs to, or call rekeyAppOwner() to move the data to the supplied owner. Nothing was changed.",
+      );
     }
   };
 
@@ -582,6 +698,20 @@ export function createLifecycle(
       recoveryKey,
       "Invalid recovery key or phrase.",
     );
+    if (state.refusal) {
+      assertRecoverableHere();
+      // Boot refused, and this is the credential of the owner whose rows the
+      // database holds: nothing to wipe or verify. Its outbox, cursors and
+      // delivery state are that owner's, so sync simply resumes.
+      if (restored.ownerId === store.ownerMarker().owner) {
+        await deps.secureStorage.setItem(mnemonicKey, restored.recoveryKey);
+        store.setOwnerMarker(restored.ownerId);
+        adopt(restored);
+        await leaveRefusal();
+        reloadApp();
+        return;
+      }
+    }
     // Safety: don't destroy local data unless the relay confirms this owner
     // actually has a backup. A valid-but-wrong credential derives a different,
     // empty owner; without this check, restore would wipe everything and
@@ -674,7 +804,14 @@ export function createLifecycle(
     // data back from. It gets at least restoreAppOwner's care. Each refusal
     // names its own condition so the app can offer the matching next step
     // (wait for sync vs. exportDatabase first) rather than one vague warning.
+    if (state.refusal) assertRecoverableHere();
     if (!options?.force) {
+      if (state.refusal) {
+        // No identity, so no relay can be asked whether it holds this data.
+        throw new Error(
+          "This device's data can't be confirmed as backed up while boot refuses its recovery key. Back up your data first. Nothing was changed.",
+        );
+      }
       const pending = store.pendingOutboxCount();
       if (pending > 0) {
         throw new Error(
@@ -784,30 +921,64 @@ export function createLifecycle(
   //   3. new credential stored       -> boot as the new owner on an already
   //      reset database: the backfill re-seeds the new owner, and the pending
   //      close runs once each relay has caught up.
+  //
+  // From a refused boot the old credential is gone, so this is the way to keep
+  // the rows under a new owner: the same steps without the retiring credential
+  // or the close. The `rekeying` marker, written before the credential, is
+  // what lets boot after step 3 accept the new credential over rows the
+  // owner marker still assigns to the old owner.
   const rekeyAppOwner = async (
     options: { recoveryKey?: string; closeOldOwner?: boolean } | undefined,
   ): Promise<RekeyResult> => {
     const previous = state.identity;
-    if (!previous) {
+    const refused = state.refusal;
+    if (!previous && !refused) {
       throw new Error("The recovery key isn't ready yet. Try again in a moment.");
     }
+    const previousOwnerId = previous?.ownerId ?? store.ownerMarker().owner;
     if (config.externalAppOwner) {
-      // The next boot would read the app's credential, not the one stored here.
-      throw new Error(
-        "This app supplies its own owner (externalAppOwner); re-key it there. Nothing was changed.",
-      );
+      // The next boot reads the app's credential, not one stored here. The one
+      // re-key that works is moving refused rows to the owner the app supplies.
+      const external =
+        refused?.kind === "credentialOwnerMismatch"
+          ? await tryDeriveIdentity(externalCredential())
+          : null;
+      if (!external) {
+        throw new Error(
+          "This app supplies its own owner (externalAppOwner); re-key it there. Nothing was changed.",
+        );
+      }
+      if (
+        options?.recoveryKey !== undefined &&
+        (await requireIdentity(options.recoveryKey, "Invalid recovery key or phrase."))
+          .ownerId !== external.ownerId
+      ) {
+        throw new Error(
+          "Under externalAppOwner the data can only move to the owner the app supplies. Nothing was changed.",
+        );
+      }
+      // No credential write, so no crash window: a stop before the marker
+      // boots refused again, and this call can simply be repeated.
+      store.resetOwnerSyncState();
+      store.setOwnerMarker(external.ownerId);
+      adopt(external);
+      await leaveRefusal();
+      return { owner: state.appOwnerValue!, previousOwnerId, closed: [] };
     }
     const next =
       options?.recoveryKey !== undefined
         ? await requireIdentity(options.recoveryKey, "Invalid recovery key or phrase.")
         : await deriveIdentity(createMnemonic());
-    if (next.ownerId === previous.ownerId) {
+    if (next.ownerId === previousOwnerId) {
       throw new Error(
-        "That is the current recovery key or phrase. Nothing was changed.",
+        refused
+          ? "That recovery key or phrase belongs to this data; restore it with restoreAppOwner() instead. Nothing was changed."
+          : "That is the current recovery key or phrase. Nothing was changed.",
       );
     }
-    const closeOldOwner = options?.closeOldOwner !== false;
-    if (closeOldOwner) {
+    // Refused: there is no old credential to retire or close with.
+    const closeOldOwner = previous !== null && options?.closeOldOwner !== false;
+    if (previous && closeOldOwner) {
       // One slot: overwriting it would leave the earlier leaked owner open.
       const pending = await tryDeriveIdentity(
         await deps.secureStorage.getItem(retiringKey),
@@ -824,6 +995,7 @@ export function createLifecycle(
     // an in-flight request drops its result once the identity has moved.
     state.identity = null;
     try {
+      store.markOwnerSwitch("rekeying", next.ownerId);
       store.resetOwnerSyncState();
       await deps.secureStorage.setItem(mnemonicKey, next.recoveryKey);
     } catch (caught) {
@@ -832,7 +1004,8 @@ export function createLifecycle(
       // late delivery record would land on the reset outbox. The push cursor it
       // writes then tells the backfill the relay is seeded, and the edits the
       // reset took out of the outbox never reach it.
-      state.identity = { ...previous };
+      state.identity = previous ? { ...previous } : null;
+      store.clearOwnerSwitch();
       if (closeOldOwner) {
         await Promise.resolve(deps.secureStorage.removeItem(retiringKey)).catch(
           () => undefined,
@@ -843,13 +1016,13 @@ export function createLifecycle(
     // Again, now in the same turn as the swap: drops whatever a pass that was
     // already running wrote under the old owner while the credential was saved.
     store.resetOwnerSyncState();
-    state.identity = next;
-    state.appOwnerValue = appOwnerFromIdentity(next);
-    state.appOwnerPromise = Promise.resolve(state.appOwnerValue);
+    store.setOwnerMarker(next.ownerId);
+    adopt(next);
+    await leaveRefusal();
     let closed: OwnerCloseResult[] = [];
     if (closeOldOwner) closed = await closePreviousAppOwner();
     else void relay.sync().catch(() => undefined);
-    return { owner: state.appOwnerValue, previousOwnerId: previous.ownerId, closed };
+    return { owner: state.appOwnerValue!, previousOwnerId, closed };
   };
 
   const kdf = deps.deriveKeyFromPassphrase;
@@ -862,6 +1035,8 @@ export function createLifecycle(
   const exportDatabase = async (options?: {
     passphrase?: string;
   }): Promise<EncryptedEnvelopeV1> => {
+    // A snapshot carries the owner's credential; a refused boot has none.
+    if (state.refusal) throw state.refusal;
     const owner = state.appOwnerValue;
     if (!owner?.recoveryKey) {
       throw new Error(
@@ -929,14 +1104,30 @@ export function createLifecycle(
         throw new Error("Backup contains conflicting recovery credentials.");
       }
     }
+    const external = config.externalAppOwner != null;
+    if (external) {
+      // The next boot reads the app's credential; another owner's rows under
+      // it would be refused there, or worse, adopted.
+      const supplied = await tryDeriveIdentity(externalCredential());
+      if (supplied?.ownerId !== derived.ownerId) {
+        throw new Error(
+          "This app supplies its own owner (externalAppOwner); only a backup of that owner can be imported. Nothing was changed.",
+        );
+      }
+    }
     // Preflight every known row before changing the secure owner credential.
     // The subsequent SQLite replacement is transactional, but secure storage
     // is not part of that transaction.
     store.validateSnapshot(snapshot);
     const previousRecoveryKey = await deps.secureStorage.getItem(mnemonicKey);
     try {
+      // A boot after a stop between the credential write and the replacement
+      // finds this marker and empties the database rather than running the
+      // backup's owner over the previous rows (re-running the import
+      // completes it). Not under externalAppOwner: boot ignores it there.
+      if (!external) store.markOwnerSwitch("replacing", derived.ownerId);
       await deps.secureStorage.setItem(mnemonicKey, derived.recoveryKey);
-      store.importSnapshot(snapshot);
+      store.importSnapshot(snapshot, derived.ownerId);
     } catch (restoreError) {
       // SQLite rolls a failed import back, but secure storage is outside that
       // transaction. Compensate it so a late constraint/I/O failure cannot
@@ -956,16 +1147,16 @@ export function createLifecycle(
           `Snapshot restore failed and the previous recovery credential could not be restored: ${String(credentialError)} (restore error: ${String(restoreError)})`,
         );
       }
+      store.clearOwnerSwitch();
       throw restoreError;
     }
-    state.identity = derived;
-    state.appOwnerValue = appOwnerFromIdentity(derived);
-    state.appOwnerPromise = Promise.resolve(state.appOwnerValue);
+    adopt(derived);
     // Re-seed the in-memory HLC high-water mark from the restored metadata so
     // the clock stays monotonic (see createClock).
     ({ time: state.hlcTime, counter: state.hlcCounter } =
       store.clockHighWaterMark());
     queryCache.refreshQueries(Object.keys(schema));
+    await leaveRefusal();
     if (state.transports.length > 0) void relay.sync().catch(() => undefined);
     reloadApp();
   };
