@@ -667,6 +667,140 @@ final class IdentityBootTests: XCTestCase {
         XCTAssertEqual(bodies(reboot), ["alpha", "beta"])
     }
 
+    // MARK: - A locked secure store (row 4)
+
+    private func assertBootFailedLocked(_ engine: SyncEngine,
+                                        file: StaticString = #filePath, line: UInt = #line) async throws {
+        guard case EngineError.secureStorageUnavailable? = engine.getBootFailure() else {
+            return XCTFail("expected secureStorageUnavailable, got \(String(describing: engine.getBootFailure()))",
+                           file: file, line: line)
+        }
+        XCTAssertNil(engine.getRefusal(), file: file, line: line)
+        XCTAssertNil(engine.currentOwner, file: file, line: line)
+        try await until {
+            await MainActor.run {
+                engine.refusal == nil && engine.bootFailure != nil
+                    && engine.lastError == EngineError.secureStorageUnavailable.description
+            }
+        }
+    }
+
+    private func rowCount(_ driver: SqliteDriver) -> Int64 {
+        guard case .integer(let n)? = try? driver.select("select count(*) as c from \"note\"").first?["c"] else { return -1 }
+        return n
+    }
+
+    func testALockedStoreFailsBootWithoutARefusalThenARetryBootsTheOwnerWithEveryRow() async throws {
+        let phrase = BIP39.createMnemonic()
+        let driver = try await owned(phrase)
+        let storage = LockableStorage([mnemonicKey: phrase])
+        let relay = OwnerRelay("boot.test")
+
+        let engine = try await boot(driver: driver, storage: storage, relay: relay)
+
+        try await assertBootFailedLocked(engine)
+        XCTAssertEqual(meta(driver, "owner:id"), try ownerId(phrase))
+        XCTAssertEqual(rowCount(driver), 2)
+        // Nothing runs on a failed boot, and nothing is written.
+        XCTAssertFalse(engine.insert("note", ["body": "x"]).isOk)
+        await engine.sync()
+        XCTAssertEqual(engine.purgeDeleted(olderThanMs: 0), 0)
+        let restore = await thrown { try await engine.restoreAppOwner(phrase) }
+        guard case EngineError.secureStorageUnavailable? = restore else { return XCTFail("got \(String(describing: restore))") }
+        let rekey = await thrown { _ = try await engine.rekeyAppOwner() }
+        guard case EngineError.secureStorageUnavailable? = rekey else { return XCTFail("got \(String(describing: rekey))") }
+        // Still locked: the retry fails the same way.
+        let early = await thrown { try await engine.retryBoot() }
+        guard case EngineError.secureStorageUnavailable? = early else { return XCTFail("got \(String(describing: early))") }
+        XCTAssertEqual(storage.writes, 0)
+        XCTAssertEqual(relay.requestCount, 0)
+        XCTAssertEqual(rowCount(driver), 2)
+
+        storage.locked = false
+        try await engine.retryBoot()
+
+        XCTAssertNil(engine.getBootFailure())
+        XCTAssertNil(engine.getRefusal())
+        let owner = await engine.appOwner
+        XCTAssertEqual(owner?.id, try ownerId(phrase))
+        XCTAssertEqual(bodies(engine), ["alpha", "beta"])
+        XCTAssertEqual(storage.writes, 0)
+        try await until { await MainActor.run { engine.bootFailure == nil && engine.lastError == nil } }
+        XCTAssertTrue(engine.insert("note", ["body": "gamma"]).isOk)
+        await engine.sync()
+        XCTAssertEqual(relay.events(try ownerId(phrase)).count, 3)
+        // Booted: another retry is a no-op.
+        try await engine.retryBoot()
+        XCTAssertEqual(engine.currentOwner?.id, try ownerId(phrase))
+    }
+
+    func testALockedStoreOverAnEmptyDatabaseMintsNothingUntilTheRetry() async throws {
+        let driver = try SQLite3Driver(path: ":memory:")
+        let storage = LockableStorage()
+
+        let engine = try await boot(driver: driver, storage: storage)
+
+        try await assertBootFailedLocked(engine)
+        XCTAssertEqual(storage.writes, 0)
+        XCTAssertNil(meta(driver, "owner:id"))
+
+        storage.locked = false
+        try await engine.retryBoot()
+
+        let owner = try XCTUnwrap(engine.currentOwner)
+        XCTAssertEqual(storage.getItem(mnemonicKey), owner.recoveryKey)
+        XCTAssertEqual(meta(driver, "owner:id"), owner.id)
+        XCTAssertEqual(storage.writes, 1)
+    }
+
+    func testARetryAfterUnlockStillRefusesACredentialItCannotTrust() async throws {
+        let driver = try await owned(BIP39.createMnemonic())
+        let storage = LockableStorage([mnemonicKey: "garbage"])
+        let engine = try await boot(driver: driver, storage: storage)
+        try await assertBootFailedLocked(engine)
+
+        storage.locked = false
+        try await engine.retryBoot()
+
+        try await assertRefused(engine, "invalidStoredCredential")
+        XCTAssertNil(engine.getBootFailure())
+        XCTAssertEqual(bodies(engine), ["alpha", "beta"])
+        XCTAssertEqual(storage.writes, 0)
+    }
+
+    func testASwitchWhileTheStoreIsLockedChangesNothing() async throws {
+        let phrase = BIP39.createMnemonic()
+        let driver = try await owned(phrase)
+        let storage = LockableStorage([mnemonicKey: phrase])
+        storage.locked = false
+        let engine = try await boot(driver: driver, storage: storage)
+        storage.locked = true
+
+        let restore = await thrown { try await engine.restoreAppOwner(BIP39.createMnemonic(), force: true) }
+        guard case EngineError.secureStorageUnavailable? = restore else { return XCTFail("got \(String(describing: restore))") }
+        let rekey = await thrown { _ = try await engine.rekeyAppOwner() }
+        guard case EngineError.secureStorageUnavailable? = rekey else { return XCTFail("got \(String(describing: rekey))") }
+
+        XCTAssertEqual(storage.writes, 0)
+        XCTAssertNil(meta(driver, "owner:replacing"))
+        XCTAssertNil(meta(driver, "owner:rekeying"))
+        XCTAssertEqual(engine.currentOwner?.id, try ownerId(phrase))
+        XCTAssertEqual(bodies(engine), ["alpha", "beta"])
+    }
+
+    func testACustomStoreWithoutCanReadItemBehavesAsBefore() async throws {
+        // Absent means absent: first run mints...
+        let fresh = LegacyStorage()
+        let minted = try await boot(storage: fresh)
+        XCTAssertNil(minted.getBootFailure())
+        XCTAssertEqual(fresh.getItem(mnemonicKey), minted.currentOwner?.recoveryKey)
+        // ...and an owned database without its credential refuses.
+        let driver = try await owned(BIP39.createMnemonic())
+        let refused = try await boot(driver: driver, storage: LegacyStorage())
+        try await assertRefused(refused, "missingStoredCredential")
+        XCTAssertNil(refused.getBootFailure())
+    }
+
     // A failed credential write: `SecureStorage` cannot report one, so the
     // engine reads each write back.
 
@@ -709,6 +843,44 @@ final class IdentityBootTests: XCTestCase {
         XCTAssertNil(meta(driver, "owner:id"))
         XCTAssertEqual(engine.insert("note", ["body": "x"]).errorMessage, "Database not ready.")
     }
+}
+
+/// A Keychain before the first unlock after a reboot: while `locked`, every
+/// read answers nil, every write is lost, and `canReadItem` says so. Counts
+/// every write attempt.
+final class LockableStorage: SecureStorage {
+    private let inner: InMemorySecureStorage
+    private let lock = NSLock()
+    private var isLocked = true
+    private var count = 0
+
+    init(_ seed: [String: String] = [:]) { inner = InMemorySecureStorage(seed) }
+
+    var locked: Bool {
+        get { lock.withLock { isLocked } }
+        set { lock.withLock { isLocked = newValue } }
+    }
+    var writes: Int { lock.withLock { count } }
+    func getItem(_ key: String) -> String? { locked ? nil : inner.getItem(key) }
+    func setItem(_ key: String, _ value: String) {
+        lock.withLock { count += 1 }
+        if !locked { inner.setItem(key, value) }
+    }
+    func removeItem(_ key: String) {
+        lock.withLock { count += 1 }
+        if !locked { inner.removeItem(key) }
+    }
+    func canReadItem(_ key: String) -> Bool { !locked }
+}
+
+/// A custom store written before `canReadItem` existed: it implements only
+/// the three original requirements, so it gets the default ("readable").
+final class LegacyStorage: SecureStorage {
+    private var items: [String: String]
+    init(_ seed: [String: String] = [:]) { items = seed }
+    func getItem(_ key: String) -> String? { items[key] }
+    func setItem(_ key: String, _ value: String) { items[key] = value }
+    func removeItem(_ key: String) { items[key] = nil }
 }
 
 /// Secure storage that counts every write, so a test can assert that a code

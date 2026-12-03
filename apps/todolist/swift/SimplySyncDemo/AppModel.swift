@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import UIKit
 
 /// Owns the engine's lifecycle for the demo: derive/persist an identity, build a
 /// configured `SyncEngine`, and surface the owner. Mirrors how a real app wires
@@ -12,6 +13,10 @@ final class AppModel: ObservableObject {
     /// missing, or naming another owner than these todos). Nothing was deleted;
     /// the app shows a recovery screen instead of the list.
     @Published private(set) var refusal: EngineError?
+    /// Set while boot failed because the Keychain is locked (launched between
+    /// a reboot and the first unlock). Not a recovery case: the app waits and
+    /// retries boot when the device is unlocked.
+    @Published private(set) var waitingForUnlock = false
     @Published private(set) var needsRecoveryConfirmation = false
     @Published private(set) var isRestoringOwner = false
     @Published var errorMessage: String?
@@ -33,6 +38,7 @@ final class AppModel: ObservableObject {
     private let recoveryConfirmedKey = "simplysync.recoveryConfirmed"
     private let relayURLKey = "simplysync.relayURL"
     private var mnemonicKey: String { "\(Self.engineName):mnemonic" }
+    private var unlockObserver: AnyCancellable?
 
     init() {
         relayURLString = defaults.string(forKey: relayURLKey) ?? Self.defaultRelayURL
@@ -40,6 +46,17 @@ final class AppModel: ObservableObject {
             needsRecoveryConfirmation = !defaults.bool(forKey: recoveryConfirmedKey)
             makeEngine()
         }
+        unlockObserver = NotificationCenter.default
+            .publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)
+            .sink { [weak self] _ in Task { await self?.retryBootIfWaiting() } }
+    }
+
+    /// Called when the Keychain becomes readable and when the app becomes
+    /// active: re-runs boot in place if it failed on a locked Keychain.
+    func retryBootIfWaiting() async {
+        guard waitingForUnlock, let engine else { return }
+        try? await engine.retryBoot()
+        refreshOwner()
     }
 
     /// Adopt a pasted recovery phrase (or legacy `sf1_` key): validate, persist it as the
@@ -144,6 +161,11 @@ final class AppModel: ObservableObject {
     private func refreshOwner() {
         owner = engine?.currentOwner
         refusal = engine?.getRefusal()
+        if case EngineError.secureStorageUnavailable? = engine?.getBootFailure() {
+            waitingForUnlock = true
+        } else {
+            waitingForUnlock = false
+        }
     }
 
     private func applyTransports() {

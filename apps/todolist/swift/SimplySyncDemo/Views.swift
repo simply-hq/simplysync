@@ -136,6 +136,20 @@ struct RestoreOwnerView: View {
     }
 }
 
+/// Shown while boot waits for a locked Keychain (the app was launched between
+/// a reboot and the first unlock). Nothing is wrong with the key or the todos;
+/// the app retries boot as soon as the device is unlocked.
+struct WaitingForUnlockView: View {
+    var body: some View {
+        VStack(spacing: 12) {
+            ProgressView()
+            Text("Waiting for this device to be unlocked…")
+                .foregroundStyle(.secondary)
+        }
+        .padding(24)
+    }
+}
+
 /// Shown when the engine refused the saved recovery key at boot. The todos are
 /// still on this device and nothing was changed; the two ways out both keep
 /// them: enter the recovery key they belong to, or start a new key.
