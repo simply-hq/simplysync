@@ -10,6 +10,9 @@ Build the engine, wait for it to open, and shut it down.
 | --- | --- | --- |
 | `createSync` | `(SyncEngineDeps) -> (Schema, SyncEngineConfig) -> SyncEngine` | Wire deps once, then build. |
 | `engine.ready` | `await engine.ready` | Resolves once boot settles. Never throws: when boot refuses the recovery key, `refusal` is set ([Identity at boot](./sync.md#identity-at-boot)). |
+| `engine.retryBoot` | `() async throws` | Re-run boot after it failed without a refusal (`bootFailure`, e.g. `.secureStorageUnavailable` while the device is locked). Throws if it fails again; no-op when booted. |
+| `engine.bootFailure` / `getBootFailure()` | `Error?` | Why boot failed outright (not a refusal). `@Published` + synchronous read; cleared by a successful `retryBoot()`. |
+| `SecureStorage.canReadItem` | `(String) -> Bool` | Whether a read of the key can be trusted right now. Default `true`; `KeychainStorage` answers `false` for any status but found / not found (a locked Keychain). |
 | `engine.refusal` / `getRefusal()` | `EngineError?` | Why boot refused the credential: `.invalidStoredCredential`, `.missingStoredCredential`, `.credentialOwnerMismatch` or `.invalidExternalCredential` (`kind` is the cross-engine name). `@Published` + synchronous read; cleared by a recovery call. Local reads work meanwhile; writes, export and sync refuse. |
 
 ## State

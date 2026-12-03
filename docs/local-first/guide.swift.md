@@ -288,7 +288,7 @@ is the name every engine uses:
 | Case (`kind`) | What happened | Offer |
 | --- | --- | --- |
 | `.invalidStoredCredential` | The saved key is corrupted or truncated | Enter the phrase, or start a new key and keep the data |
-| `.missingStoredCredential` | The saved key is gone but the data is here (Keychain not restored with a device backup, a renamed `name`, a Keychain still locked before first unlock) | Same |
+| `.missingStoredCredential` | The saved key is gone but the data is here (Keychain not restored with a device backup, a renamed `name`) | Same |
 | `.credentialOwnerMismatch` | The saved key belongs to a different owner than the data | Same |
 | `.invalidExternalCredential` | Your `externalAppOwner` doesn't parse | Fix what your app supplies |
 
@@ -338,9 +338,39 @@ you now supply. `restoreAppOwner` and `resetAppOwner` throw
 `.ownerSuppliedByApp` there. The full rules are in
 [Identity at boot](./sync.md#identity-at-boot).
 
-A credential write that does not read back from the Keychain (a locked
-Keychain fails silently) throws `.credentialNotSaved` from restore and reset,
-and fails a first-run boot, changing nothing.
+A credential write that does not read back from the Keychain throws
+`.credentialNotSaved` from restore and reset, and fails a first-run boot,
+changing nothing.
+
+### When the device is still locked
+
+iOS launches apps between a reboot and the first unlock (prewarming,
+background fetch, pushes, widgets), and the Keychain can't be read then:
+`KeychainStorage` stores the key `AfterFirstUnlock`. That is not a missing
+key, so boot neither refuses nor mints. It fails with
+`EngineError.secureStorageUnavailable` (no `kind`), writes nothing, and
+publishes it as `engine.bootFailure` (`getBootFailure()` for a synchronous
+read). Writes fail, queries return nothing and no relay is contacted;
+recovery calls throw the same error. Show a neutral "waiting for the device
+to be unlocked" state, not the recovery screen, and retry in place once it
+is unlocked:
+
+```swift
+// Called on UIApplication.protectedDataDidBecomeAvailableNotification and
+// when the scene becomes active.
+if case EngineError.secureStorageUnavailable? = engine.getBootFailure() {
+    try? await engine.retryBoot() // throws again if it is still locked
+    // Then as after `ready`: booted, or refused (`engine.refusal`).
+}
+```
+
+`retryBoot()` re-runs the whole boot, decision table included; concurrent
+calls share one attempt, and it does nothing on an engine that booted. `ready`
+resolved with the first attempt and does not move; `retryBoot()` returning is
+the `ready` of each further attempt. The TodoList demo does exactly this
+(`WaitingForUnlockView`). A custom `SecureStorage` that can become unreadable
+should implement `canReadItem(_:)`, which defaults to `true`; returning nil
+from `getItem` for a store it can't read would otherwise mean "no key".
 
 ### Restore on a new device
 

@@ -146,6 +146,16 @@ operators) observe without any code change on their side.
     wipe and continue), a re-key throws `.rekeyRefused` and keeps the current
     owner, and a first-run boot fails instead of running an owner it could
     not save.
+  - A Keychain that can't be read (locked between a reboot and the first
+    unlock, when iOS still launches apps in the background) is neither a
+    missing key nor a first run: boot fails with the new
+    `EngineError.secureStorageUnavailable` (no `kind`, nothing written,
+    published as `bootFailure` / `getBootFailure()`), and the new
+    `retryBoot()` runs boot again in place once the device is unlocked.
+    `SecureStorage` gains `canReadItem(_:)` with a default of `true`, so
+    custom stores keep compiling; `KeychainStorage` answers `false` for any
+    status but found / not found. Restore, reset, re-key and import throw the
+    same error, before writing anything, while the store is unreadable.
   - `restoreAppOwner` and `resetAppOwner` wait for boot to finish.
   - Relay history now includes `epoch:` keys, as in TypeScript (tombstone
     purge stays refused on a database that has only those).

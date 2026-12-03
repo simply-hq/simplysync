@@ -137,12 +137,18 @@ in order; the first matching row applies. "Refuse" means: write nothing to
 secure storage, make no relay request, and fail boot with an `InitError`
 carrying the `kind`.
 
+Because an absent *S* now means "refuse" (row 5) or "first run" (row 6),
+every secure-storage adapter (`expo-secure-store`, Android Keystore-backed
+stores, the Keychain, custom ones) must surface a locked or unavailable store
+as a failed read (throw, or in Swift report it through
+`SecureStorage.canReadItem`), never as an absent value.
+
 | # | Condition | Action |
 | --- | --- | --- |
 | 1 | `externalAppOwner` is set and *E* is not valid (including empty) | Refuse `invalidExternalCredential`. Never fall through to *S*. |
 | 2 | *E* valid, *M* set, *M* ≠ *C* | Refuse `credentialOwnerMismatch`. |
 | 3 | *E* valid | Adopt *C*. Set *M* = *C*. |
-| 4 | Reading *S* throws | Fail boot with an `InitError` (no `kind`), as before. (Swift: `SecureStorage.getItem` cannot throw, so an unreadable item reads as absent and lands on row 5 or 6.) |
+| 4 | Reading *S* throws | Fail boot with an `InitError` (no `kind`), as before. (Swift: `getItem` cannot throw, so a nil read counts as a failed one when `canReadItem` is false, as for a Keychain locked before the first unlock: `EngineError.secureStorageUnavailable`, published as `bootFailure`, and `retryBoot()` runs boot again in place.) |
 | 5 | *S* absent or empty, and the database belongs to an owner (*M* set, or the legacy evidence above) | Refuse `missingStoredCredential`. |
 | 6 | *S* absent or empty | First run: mint a phrase, write it to secure storage, **then** set *M*. |
 | 7 | *S* present but not valid | Refuse `invalidStoredCredential`. |
