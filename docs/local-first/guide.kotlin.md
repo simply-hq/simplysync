@@ -113,6 +113,7 @@ val engine = createSync(deps)(appSchema, SyncEngineConfig(
 ))
 
 engine.ready() // suspend: resolves once the DB is open and the owner is loaded
+               // throws SyncInitException when boot refuses the recovery key
 ```
 
 Keep `schemaVersion` at `1` for additive table and column changes. Only bump it
@@ -125,7 +126,9 @@ changing a type — is covered in [Schema evolution](./schema.md).
 
 On first run the engine mints a new owner (a fresh 12-word recovery phrase,
 stored via `secureStorage`). On later runs it loads the existing one — including
-an `sf1_` key, which still derives.
+an `sf1_` key, which still derives. If the saved key can't be trusted, boot
+refuses instead of minting over this device's data
+([When boot refuses the recovery key](#when-boot-refuses-the-recovery-key)).
 
 ### Platform drivers
 
@@ -148,6 +151,29 @@ tests (`":memory:"` for in-memory). On Android, inject a thin
 **`SecureStorage`** — stores the recovery secret in the OS secret store
 (`getItem` / `setItem` / `removeItem`). `InMemorySecureStorage` is for tests; on
 Android, back it with the Keystore / `EncryptedSharedPreferences`.
+
+`getItem` must **throw** when the store is locked or unavailable, and return
+`null` only when the item truly does not exist. Boot reads "no credential" as
+either "refuse: this data's key is missing" or "first run: mint a new owner",
+so a locked store that answers `null` gets the user a recovery screen, or a
+new owner on an empty database. On Android this is a real window: a
+credential-encrypted `EncryptedSharedPreferences` or a Keystore key that needs
+the user is unusable in Direct Boot before the first unlock, and boot
+receivers, FCM and WorkManager can launch the app then; the Keystore can also
+fail transiently. When `getItem` throws, boot fails plainly: nothing is
+written, no `refusal` is published, `ready()` returns with `appOwner()` null
+and the reason on `lastError`, and local rows stay as they were. Once the
+store is usable (for example on `ACTION_USER_UNLOCKED`), call
+`engine.retryBoot()`, which re-runs the identity decision in place and
+returns `true` when the engine has an owner:
+
+```kotlin
+engine.ready()
+if (engine.appOwner() == null && engine.refusal.value == null) {
+    // The store threw (locked or unavailable). Retry when the user unlocks.
+    onUserUnlocked { scope.launch { engine.retryBoot() } }
+}
+```
 
 ## State management
 
@@ -274,6 +300,82 @@ Surface `owner.recoveryKey` so the user can save it — it's the
 > choice instead of silently changing owners. Full detail is in the
 > [interop boundary](./native.md#identity-derivation-the-interop-boundary).
 
+### When boot refuses the recovery key
+
+> **Behaviour change.** Earlier Kotlin builds minted a new owner in these
+> cases, overwrote the saved value and kept the rows, silently splitting the
+> device from the owner's other devices.
+
+Boot refuses, rather than minting a new owner over this device's data, when
+the saved credential can't be trusted. Nothing is written to secure storage
+(not even the profile marker or a tidier spelling of the phrase) and no relay
+is contacted. `engine.ready()` throws `SyncInitException`, and
+`engine.refusal` (a `StateFlow<SyncInitException?>`) holds it; `lastError`
+carries its message:
+
+| `kind` (`InitErrorKind`) | `kind.value` | What happened | Offer |
+| --- | --- | --- | --- |
+| `INVALID_STORED_CREDENTIAL` | `invalidStoredCredential` | The saved key is corrupted or truncated | Enter the phrase, or start a new key and keep the data |
+| `MISSING_STORED_CREDENTIAL` | `missingStoredCredential` | The saved key is gone but the data is here (Auto Backup restored the database but not the Keystore, cleared app credentials, a renamed storage key) | Same |
+| `CREDENTIAL_OWNER_MISMATCH` | `credentialOwnerMismatch` | The saved key belongs to a different owner than the data | Same |
+| `INVALID_EXTERNAL_CREDENTIAL` | `invalidExternalCredential` | Your `externalAppOwner` doesn't parse | Fix what your app supplies |
+
+```kotlin
+try {
+    engine.ready()
+} catch (e: SyncInitException) {
+    showRecoveryScreen(e.kind, e.message) // the message never contains the credential
+}
+
+// Or drive Compose from the state: it goes back to null once recovered.
+val refusal by engine.refusal.collectAsState()
+
+// "Enter your recovery phrase": the phrase this data belongs to is adopted
+// without wiping anything or contacting a relay. Another owner's phrase is an
+// ordinary restore (relay check, then wipe and pull).
+engine.restoreAppOwner(phrase)
+
+// "Start a new key and keep this data": the rows move to a new owner and are
+// re-uploaded under it. The old owner can't be closed (its key is gone).
+val result = engine.rekeyAppOwner()
+showRecoveryPhrase(result.owner.recoveryKey)
+```
+
+UX for the recovery screen:
+
+- Say what happened in plain words and that nothing was deleted. Put the
+  phrase field first; most users who see this still have their phrase.
+- Label the second action by its outcome ("Start a new key and keep my data")
+  and confirm it: the owner's other devices stay on the old key, and edits
+  made here no longer reach them.
+- While the screen is up, local rows still read (`liveQuery`, `loadQuery`,
+  `getQueryRows`), so you can show the data. `appOwner()` is `null`; writes
+  return `MutationResult.Failure` with the refusal message; `exportDatabase`
+  throws the `SyncInitException`; `purgeDeleted` purges nothing; `sync()`,
+  polling and `getRelayStatuses()` contact no relay; `closePreviousAppOwner()`
+  returns an empty list.
+- `resetAppOwner(force = true)` (empty database, new owner; without `force` it
+  throws `IllegalStateException`) and `importDatabase(file, recoveryKey = …)`
+  also work from here, for "start over" and "I have a backup file".
+- Each recovery call finishes the boot work it skipped (deferred replay, the
+  first sync, polling), clears `refusal` and `lastError`, and from then on
+  `ready()` returns normally — unlike TypeScript, where `ready` stays
+  rejected. No new engine is needed.
+
+Under `externalAppOwner` the app owns the credential, so only the app can fix a
+refusal: supply the owner the data belongs to, or, after a
+`CREDENTIAL_OWNER_MISMATCH`, call `rekeyAppOwner()` to move the data to the
+owner you now supply. `restoreAppOwner` and `resetAppOwner` throw
+`EngineException` there.
+
+A phrase can derive two owners in this engine, one per
+`MnemonicIdentityProfile`. The database records its owner (`owner:id`), and
+boot adopts whichever derivation names it, repairing the profile marker if it
+was lost or stale, so a legacy `EVOLU_LEGACY_V1` install keeps booting with no
+user action. A phrase is refused as a mismatch only when neither derivation
+names the data's owner. The full rules are in
+[Identity at boot](./sync.md#identity-at-boot).
+
 ### Restore on a new device
 
 Boot with the saved secret and sync from scratch:
@@ -381,6 +483,10 @@ if (result.closed.any {
 - Refuses with `EngineException`, changing nothing, under `externalAppOwner`,
   for the current credential, or while an earlier re-key's close is still
   pending.
+- After a refused boot it starts a new owner that keeps the rows, closes
+  nothing (`closed` is empty), and reports the data's `owner:id` as
+  `previousOwnerId`, which is `String?`: `null` on a database from before
+  owner markers.
 
 Re-keying cannot recall data someone already pulled with the old phrase, and
 blob chunks are not migrated. See
@@ -419,9 +525,10 @@ engine.importDatabase(backup, recoveryKey = phrase)         // or passphrase = p
   `EngineException`. Either way nothing changed.
 - The credential lives in secure storage, outside the SQLite transaction. It is
   written first and written back if the replacement fails, so a failed import
-  leaves both as they were. A crash between the two can still leave the next
-  launch on the backup's owner over the previous rows; running the import again
+  leaves both as they were. A crash between the two boots the backup's owner on
+  an emptied database (never over the previous rows); running the import again
   completes it.
+- Works while boot is refused; pass `recoveryKey` or `passphrase` explicitly.
 - **Legacy profile.** An owner on `EVOLU_LEGACY_V1` exports its phrase under a
   Kotlin-only field. Another Kotlin device restores it on that profile;
   TypeScript (and any engine without the profile) refuses the file instead of
@@ -495,6 +602,10 @@ Cloudflare or on your own server ([Self-hosting](./self-hosting.md)).
   `importDatabase` takes that text.
 - **A legacy mnemonic profile.** New phrases interoperate with TS/Swift; Kotlin
   additionally retains Evolu-derived owners for safe Android upgrades ([Identity management](#identity-management)).
+- **A refused boot** throws `SyncInitException` (an `EngineException` with an
+  `InitErrorKind`) from `ready()` and holds it on the `refusal` flow instead of
+  `getError()`; `ready()` returns normally again once a recovery call succeeds
+  ([When boot refuses the recovery key](#when-boot-refuses-the-recovery-key)).
 
 ---
 

@@ -1052,7 +1052,8 @@ class EngineTest {
             val engine = createSync(
                 SyncEngineDeps(
                     makeDriver = { JdbcSqliteDriver(path.toString()) },
-                    secureStorage = InMemorySecureStorage(),
+                    // The database belongs to an owner, so boot needs its credential.
+                    secureStorage = InMemorySecureStorage(mapOf("relay-history:mnemonic" to abandonMnemonic)),
                 ),
             )(schema, SyncEngineConfig(name = "relay-history"))
             engine.ready()

@@ -92,9 +92,10 @@ the device rebuilds identical state regardless of pull order.
 
 > **Status.** Normative for every engine. TypeScript implements it
 > (`packages/simplysync-engine`, `test/identity-boot.test.ts`), and so does
-> Swift (`Sources/SimplySync`, `IdentityBootTests.swift`). **Kotlin does not
-> yet**: it still treats an invalid credential as absent and mints over it
-> (see the [porting checklist](#porting-checklist)).
+> Swift (`Sources/SimplySync`, `IdentityBootTests.swift`) and Kotlin
+> (`apps/todolist/kotlin`, `IdentityBootTest.kt`; see the
+> [Kotlin notes](#kotlin-notes)). The [porting checklist](#porting-checklist)
+> is kept for other ports.
 
 Boot must never let a credential it cannot trust adopt rows that belong to
 another owner. A credential that does not parse is not "no credential", and a
@@ -220,11 +221,59 @@ A failed credential write removes the switch key it wrote. An app that changes
 `externalAppOwner` over the same database is refused (row 2); one that
 replaces the database with it (as the TodoList web demo does) boots normally.
 
+### Kotlin notes
+
+How `apps/todolist/kotlin` maps the rules above:
+
+- **Error and state API.** `ready()` throws `SyncInitException` (an
+  `EngineException`) whose `kind` is an `InitErrorKind`; `kind.value` is the
+  `kind` string above, verbatim. `engine.refusal` (a
+  `StateFlow<SyncInitException?>`) is the `getError()` InitError, and
+  `lastError` carries the message. A recovery call clears both, and from then
+  on `ready()` returns normally: Kotlin's `ready()` is a call, not a settled
+  promise, so it reports the engine's current state. Row 4 keeps the earlier
+  Kotlin behaviour: `lastError` is set, `ready()` returns, and there is no
+  owner. That holds for every secure-storage read boot makes (the
+  credential, the profile marker); a throwing read of the retiring
+  credential leaves the pending close as it was. Nothing is written, so
+  `retryBoot()` re-runs the identity decision in place once the store is
+  usable.
+- ***E*** is `externalAppOwner.recoveryKey`, or its `mnemonic` when
+  `recoveryKey` is empty (`AppOwner.recoveryKey` is non-null).
+- **Two derivations per phrase.** A BIP39 phrase derives one owner per
+  `MnemonicIdentityProfile` (`SIMPLYSYNC_V1`, and `EVOLU_LEGACY_V1` for
+  pre-profile Android installs). Wherever the table compares *C* with *M*,
+  *R* or *K*, *C* is either derivation: the one that names the key is
+  adopted. The profile ladder (configured profile, `<name>:mnemonicIdentityProfile`
+  in secure storage, `identity:mnemonicProfile` in `_sync_meta`, the outbox
+  envelope owner, rows imply legacy) only picks the derivation where no key
+  names one: row 3 with *M* unset and row 12. After adopting, the profile
+  marker is rewritten in both places if it differs, so a lost or stale
+  marker is repaired rather than read as a mismatch. Rows 2 and 11 refuse only
+  when neither derivation names *M*. The configured
+  `mnemonicIdentityProfile` does not outrank *M*: the marker records how the
+  rows were actually written. `sf1_` keys have one derivation. A restore while
+  refused likewise matches either derivation against *M*, and a re-key while
+  refused derives its new phrase with the profile recorded in `_sync_meta`.
+- **Nothing written on refusal** includes the profile marker and the
+  canonical-spelling rewrite. On adopt, the order is *M*, the profile marker,
+  then the canonical spelling. Under `externalAppOwner` boot still records the
+  profile marker in secure storage on adopt (never the credential).
+- **Owner switches** run under the engine lock, so no pass interleaves. The
+  re-key therefore runs one reset and sets *M* right after the credential
+  write: nothing can write between them for a second reset to drop. The wipe
+  of row 9, restore and reset also rewrites `legacyImported` and the profile
+  marker in the same transaction as *M*. A credential write that throws an `Exception` removes
+  the switch key it wrote.
+- `bootJob` stays lazily created and started from the trailing `init` block;
+  nothing new runs during construction.
+
 ### Porting checklist
 
-For Swift (`Sources/SimplySync/Engine/SyncEngine.swift`, `resolveIdentity`;
-done, `IdentityBootTests.swift`) and Kotlin
-(`apps/todolist/kotlin/.../SyncEngine.kt`, boot):
+Both native ports are done: Swift (`Sources/SimplySync/Engine/SyncEngine.swift`,
+`resolveIdentity`, `IdentityBootTests.swift`) and Kotlin
+(`apps/todolist/kotlin/.../SyncEngine.kt`, `resolveIdentity`; see the
+[Kotlin notes](#kotlin-notes)). For any further port:
 
 1. Fix the existing bug first: an invalid `externalAppOwner` currently falls
    through and can overwrite a valid stored credential. Row 1 refuses instead.
@@ -880,9 +929,6 @@ what the design guarantees; availability is what self-hosting is for.
   ([details](#my-recovery-phrase-leaks)).
 - A recovery credential boot cannot trust (unparseable, missing over an
   owned database, or naming another owner than the rows) is refused by the
-  TypeScript and Swift engines; see [Identity at boot](#identity-at-boot).
-  **Kotlin still falls through until ported:** it treats an unparseable stored
-  or external credential as absent, mints a new owner, overwrites the stored
-  value and keeps the local rows, so the device silently splits from the
-  owner's other devices. Restoring the original phrase with `restoreAppOwner`
-  recovers the old owner there.
+  TypeScript, Swift and Kotlin engines; see [Identity at boot](#identity-at-boot).
+  A secret store that is locked or unavailable must surface as a failed read,
+  never as an absent credential.
