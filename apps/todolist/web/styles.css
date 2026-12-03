@@ -99,15 +99,6 @@ a:active {
   white-space: nowrap;
 }
 
-.brand-mark {
-  display: inline-block;
-  flex: 0 0 auto;
-  width: 24px;
-  height: 24px;
-  background: var(--color-accent-2);
-  -webkit-mask: url("simplysync-mark.svg") center / contain no-repeat;
-  mask: url("simplysync-mark.svg") center / contain no-repeat;
-}
 
 .theme-toggle {
   display: inline-grid;
