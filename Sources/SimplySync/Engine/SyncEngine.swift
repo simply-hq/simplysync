@@ -17,9 +17,14 @@ public enum EngineError: Error, CustomStringConvertible {
     case rekeyRefused(String)
     /// `importDatabase` refused; nothing was changed. The payload says why.
     case importRefused(String)
+    /// `externalAppOwner` does not parse. Boot fails and secure storage is
+    /// left alone; only the app can fix what it supplies.
+    case invalidExternalCredential
 
     public var description: String {
         switch self {
+        case .invalidExternalCredential:
+            return "The externalAppOwner credential is not a valid recovery key or phrase. Nothing was changed."
         case .importRefused(let reason):
             return reason
         case .noBackup:
@@ -181,6 +186,13 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
     }
 
     private func loadIdentity() throws {
+        // The app owns an external credential: an invalid one fails boot. It
+        // must never fall through to secure storage, where the mint below
+        // would overwrite a valid stored credential.
+        if let external = config.externalAppOwner,
+           (try? IdentityDeriver.derive(from: external.recoveryKey)) == nil {
+            throw EngineError.invalidExternalCredential
+        }
         var secret = config.externalAppOwner?.recoveryKey ?? deps.secureStorage.getItem(mnemonicKey)
         if secret == nil || (try? IdentityDeriver.derive(from: secret!)) == nil {
             // A new owner gets the human format (parity with the TS engine): a
