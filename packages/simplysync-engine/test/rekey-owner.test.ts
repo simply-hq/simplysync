@@ -477,6 +477,12 @@ describe("rekeyAppOwner", () => {
   });
 });
 
+const ownerMarker = (db: Database) =>
+  (db.prepare(`select key, value from _sync_meta where key like 'owner:%'`).all() as {
+    key: string;
+    value: string;
+  }[]).map((r) => [r.key, r.value]);
+
 describe("rekeyAppOwner crash points", () => {
   // Each test lets the process die at one step, then boots a fresh engine on
   // the same database and secure storage.
@@ -513,6 +519,7 @@ describe("rekeyAppOwner crash points", () => {
   test("after the delivery state is reset: boots as the old owner and re-seeds it", async () => {
     const { relay, oldOwner, before, reboot, storage } = await crashAt(MNEMONIC, false);
     expect((await reboot.engine.appOwner)?.id).toBe(oldOwner.id);
+    expect(ownerMarker(reboot.db)).toEqual([["owner:id", oldOwner.id]]);
     expect(await allNotes(reboot.engine)).toEqual(before);
     await reboot.engine.sync();
     await until(async () => (await storage.getItem(RETIRING)) === null);
@@ -530,6 +537,8 @@ describe("rekeyAppOwner crash points", () => {
     const { relay, oldOwner, before, reboot, storage } = await crashAt(MNEMONIC, true);
     const owner = (await reboot.engine.appOwner)!;
     expect(owner.id).not.toBe(oldOwner.id);
+    // The `rekeying` marker let boot accept the new credential over the rows.
+    expect(ownerMarker(reboot.db)).toEqual([["owner:id", owner.id]]);
     expect(await allNotes(reboot.engine)).toEqual(before);
     expect(before.map((n) => n.body)).toContain("sealed, unsent");
     await until(async () => (await storage.getItem(RETIRING)) === null);

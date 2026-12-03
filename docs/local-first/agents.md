@@ -105,6 +105,8 @@ export const engine = createSync({
   transports: [], // local-only; add your relay's HTTPS URL when needed
 });
 
+// Rejects with a SyncInitError when the saved recovery key can't be trusted:
+// show a recovery screen (restoreAppOwner / rekeyAppOwner), never delete data.
 await engine.ready;
 ```
 
@@ -200,9 +202,14 @@ Modern browsers, Node 20+, and Bun have them; React Native does not by default.
 
 **Identity** — `appOwner`, `restoreAppOwner(key, {force?})`, `resetAppOwner({force?})`,
 `rekeyAppOwner({recoveryKey?, closeOldOwner?})` (leaked phrase: keep rows, move
-to a new owner, close the old), `closePreviousAppOwner()`,
+to a new owner, close the old; after a refused boot: new key, keep rows),
+`closePreviousAppOwner()`,
 `exportDatabase({passphrase?})`,
-`importDatabase(file, {recoveryKey|passphrase})`.
+`importDatabase(file, {recoveryKey|passphrase})`. A refused boot rejects
+`ready` with `SyncInitError` (`kind`: `invalidStoredCredential`,
+`missingStoredCredential`, `credentialOwnerMismatch`,
+`invalidExternalCredential`); local reads keep working, writes and sync refuse
+([details](./guide.md#when-boot-refuses-the-recovery-key)).
 
 **Sync** — `setTransports(ts)`, `sync()`, `getSyncState()`,
 `subscribeSyncState(fn)`, `getRelayStatuses()`, `getSyncLog(limit?)`,
@@ -236,6 +243,7 @@ row), `uuidToId` / `idToUuid` (external UUID keys round-trip).
 | `try { engine.insert(...) }` | check the returned `result.ok` |
 | `getQueryRows` during boot | `await engine.ready` first, or use `loadQuery` (it awaits) |
 | storing `recoveryKey` in state or SQLite | leave it in `secureStorage`; display once |
+| clearing storage when `ready` rejects | branch on `SyncInitError.kind`; offer `restoreAppOwner(phrase)` or `rekeyAppOwner()` |
 | a server endpoint that reads user rows | keep it on-device; the relay can't decrypt |
 | `schemaVersion: 2` for a new column | keep `1`; additive changes need no bump |
 | renaming or removing a column | add a new column and read both; keep the old one declared ([Schema evolution](./schema.md)) |

@@ -8,13 +8,14 @@ import {
   SqliteIntrospector,
   SqliteQueryCompiler,
 } from "kysely";
-import type {
-  Database,
-  Query,
-  SchemaDefinition,
-  SyncEngine,
-  SyncEngineConfig,
-  SyncEngineDeps,
+import {
+  SyncInitError,
+  type Database,
+  type Query,
+  type SchemaDefinition,
+  type SyncEngine,
+  type SyncEngineConfig,
+  type SyncEngineDeps,
 } from "./engine-types.js";
 import { createEngineState } from "./engine/state.js";
 import { TOMBSTONE_RETENTION_MS } from "./engine/constants.js";
@@ -181,13 +182,26 @@ export const createSync =
     // engine.ready: kick off init exactly once; every awaiting method uses this
     // single promise (loadQuery, the appOwner getter).
     const ready = lifecycle.init();
+    // What every other awaiting method waits on: boot finished, or refused a
+    // credential (docs/local-first/sync.md, "Identity at boot"). A refused
+    // engine still reads local rows and runs the recovery calls; each method
+    // decides what it can do without an identity. Created per call so that
+    // an unawaited `ready` rejects exactly as it always did.
+    const booted = (): Promise<void> =>
+      ready.catch((caught: unknown) => {
+        if (!(caught instanceof SyncInitError)) throw caught;
+      });
 
     // Retain synced tombstones until the protocol has a durable, cross-device
     // delete watermark. Hard-deleting/compacting them today lets a long-offline
     // device resurrect stale data. Durable relay history keeps this guard
     // active after transports are detached.
+    // A refused boot hard-deletes nothing: the rows may be restored under
+    // their owner, whose peers can still resurrect them.
     const peersMayResurrect = () =>
-      state.transports.length > 0 || store.hasRelayHistory();
+      state.refusal !== null ||
+      state.transports.length > 0 ||
+      store.hasRelayHistory();
 
     const instance: SyncEngine<S> = {
       createQuery(fn, options) {
@@ -205,7 +219,7 @@ export const createSync =
         return queryCache.getRows(query) as readonly R[];
       },
       async loadQuery<R>(query: Query<R>) {
-        await ready;
+        await booted();
         return queryCache.loadRows(query) as readonly R[];
       },
       subscribeQuery(query) {
@@ -265,33 +279,36 @@ export const createSync =
       },
       get appOwner() {
         // STABLE promise reference (React `use()`); reset only on owner switch.
-        state.appOwnerPromise ??= ready.then(() => state.appOwnerValue);
+        // Resolves null while boot is refused.
+        state.appOwnerPromise ??= booted().then(() => state.appOwnerValue);
         return state.appOwnerPromise;
       },
-      restoreAppOwner(recoveryKey, options) {
+      async restoreAppOwner(recoveryKey, options) {
+        await booted();
         return lifecycle.restoreAppOwner(
           recoveryKey,
           options,
           instance.reloadApp,
         );
       },
-      resetAppOwner(options?: { force?: boolean }) {
+      async resetAppOwner(options?: { force?: boolean }) {
+        await booted();
         return lifecycle.resetAppOwner(options, instance.reloadApp);
       },
       async rekeyAppOwner(options) {
-        await ready;
+        await booted();
         return lifecycle.rekeyAppOwner(options);
       },
       async closePreviousAppOwner() {
-        await ready;
+        await booted();
         return lifecycle.closePreviousAppOwner();
       },
       async exportDatabase(options) {
-        await ready;
+        await booted();
         return lifecycle.exportDatabase(options);
       },
       async importDatabase(envelope, options) {
-        await ready;
+        await booted();
         return lifecycle.importDatabase(envelope, options, instance.reloadApp);
       },
       subscribeError(listener) {
@@ -315,7 +332,7 @@ export const createSync =
         return store.pendingOutboxCount();
       },
       async getRelayStatuses() {
-        await ready;
+        await booted();
         return relay.getRelayStatuses();
       },
       purgeDeleted(options) {
