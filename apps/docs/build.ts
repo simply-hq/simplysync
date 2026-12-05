@@ -1,5 +1,6 @@
 import {
   copyFile,
+  cp,
   mkdir,
   readFile,
   readdir,
@@ -11,6 +12,8 @@ import { basename, dirname, join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { marked } from "marked";
 import { createHighlighter, type Highlighter } from "shiki";
+import { renderCommunity } from "./community";
+import { renderPersonalApps } from "./personal-apps";
 
 // Renders the shared markdown in docs/local-first/ into a small, dependency-light
 // static site (dist/). The markdown files stay the single source of truth — this
@@ -134,9 +137,7 @@ const SITE_ORIGIN = "https://simplysync.org";
 const SITE_DESCRIPTION =
   "Documentation for SimplySync, the app-owned, end-to-end-encrypted local-first sync engine.";
 const OG_SITE_NAME = "SimplySync";
-const SIMPLY_FINANCE_URL = "https://simplyfinance.app/";
-const SIMPLYNOTES_URL = "https://notes.simplysync.org/";
-const GOALIST_URL = "https://goalist.app/";
+const ORGANIZATION_URL = "https://github.com/simplysync";
 const SIMPLYSYNC_CLOUD_URL = "https://cloud.simplysync.org/";
 const REPO_URL = "https://github.com/simply-hq/simplysync";
 // The mark on the Simply family's blue icon gradient, drawn in CSS (.app-icon).
@@ -464,9 +465,9 @@ function renderSidebarFoot(): string {
   return `<div class="sidebar-foot">
         <nav class="sidebar-links" aria-label="More">
           <a href="demo.html">Demo</a>
-          <a href="showcase.html">Showcase</a>
+          <a href="apps.html">Apps</a>
           <a href="${SIMPLYSYNC_CLOUD_URL}">Cloud ↗</a>
-          <a href="${REPO_URL}">GitHub ↗</a>
+          <a href="${REPO_URL}">Library source ↗</a>
         </nav>
         ${THEME_TOGGLE}
       </div>`;
@@ -488,7 +489,7 @@ function renderLangTabs(
   return `<nav class="lang-tabs" aria-label="Client language">${items}</nav>`;
 }
 
-function renderTopbar(showMenu: boolean): string {
+function renderTopbar(showMenu: boolean, activePage?: "apps"): string {
   return `<header class="topbar">
     <div class="topbar-inner">
       ${showMenu ? MENU_TOGGLE : ""}
@@ -496,11 +497,11 @@ function renderTopbar(showMenu: boolean): string {
         <a class="brand" href="index.html" aria-label="SimplySync home">${BRAND_MARK}<span class="brand-name">${SITE_TITLE}</span></a>
       </div>
       <nav class="topbar-links" aria-label="Primary">
+        <a class="topbar-apps" href="apps.html"${activePage === "apps" ? ' aria-current="page"' : ""}>Apps</a>
         <a href="docs.html">Docs</a>
         <a href="demo.html">Demo</a>
-        <a class="topbar-showcase" href="showcase.html">Showcase</a>
         <a href="${SIMPLYSYNC_CLOUD_URL}">Cloud ↗</a>
-        <a class="topbar-github" href="${REPO_URL}">GitHub ↗</a>
+        <a class="topbar-github" href="${REPO_URL}">Source ↗</a>
       </nav>
       ${THEME_TOGGLE}
     </div>
@@ -511,13 +512,14 @@ function renderFooter(extraClass = ""): string {
   const className = extraClass ? `site-footer ${extraClass}` : "site-footer";
   return `<footer class="${className}">
       <div class="footer-colophon">
-        <p class="footer-statement"><strong>SimplySync</strong> — app-owned, encrypted sync infrastructure.</p>
+        <p class="footer-statement"><strong>SimplySync</strong> is the open-source sync library for personal apps.</p>
         <div class="footer-meta">
-          <span>MIT licensed.</span>
+          <span>Library licensed under MIT.</span>
           <nav class="footer-links" aria-label="Project resources">
-            <a href="showcase.html">Showcase</a>
+            <a href="apps.html">Apps</a>
             <a href="${SIMPLYSYNC_CLOUD_URL}">Cloud ↗</a>
-            <a href="${REPO_URL}">GitHub ↗</a>
+            <a href="${REPO_URL}">Library source ↗</a>
+            <a href="${ORGANIZATION_URL}">GitHub organization ↗</a>
             <a href="${REPO_BLOB_BASE}/SECURITY.md">Security</a>
             <a href="llms.txt">llms.txt</a>
           </nav>
@@ -621,12 +623,13 @@ function pageHead(options: {
 }
 
 function landingHtml(assetVersion: string, quickstart: string): string {
-  const pageTitle = `${SITE_TITLE} · App-owned local-first sync`;
+  const pageTitle = `${SITE_TITLE} · Private sync for personal apps`;
+  const description = "Discover personal apps and build your own with SimplySync, the open-source library for offline storage and encrypted sync across devices.";
   const canonical = canonicalUrl("index.html");
   return `<!doctype html>
 <html lang="en">
 <head>
-  ${pageHead({ title: pageTitle, description: SITE_DESCRIPTION, canonical, assetVersion })}
+  ${pageHead({ title: pageTitle, description, canonical, assetVersion })}
 </head>
 <body class="landing-page">
   <a class="skip-link" href="#content">Skip to content</a>
@@ -634,11 +637,11 @@ function landingHtml(assetVersion: string, quickstart: string): string {
   <main id="content" class="landing-main">
     <section class="landing-hero" aria-labelledby="landing-title">
       <header class="landing-hero-copy">
-        <h1 id="landing-title">Private sync, owned by your app.</h1>
-        <p>Write to local SQLite first. SimplySync seals changes on-device and sends only ciphertext through an optional relay.</p>
+        <h1 id="landing-title">Private sync for personal apps.</h1>
+        <p>SimplySync is an open-source library for apps that work offline and sync across your devices. Explore our apps for everyday life or build one of your own.</p>
         <div class="landing-actions">
-          <a class="landing-primary" href="guide.html">Start integrating</a>
-          <a class="landing-secondary" href="demo.html">Live demo <span aria-hidden="true">→</span></a>
+          <a class="landing-primary" href="apps.html">Explore the apps</a>
+          <a class="landing-secondary" href="guide.html">Build with SimplySync <span aria-hidden="true">→</span></a>
         </div>
       </header>
     </section>
@@ -668,7 +671,7 @@ function landingHtml(assetVersion: string, quickstart: string): string {
           <tbody><tr><td>42</td><td>Buy milk</td><td>0</td></tr></tbody>
         </table>
       </div>
-      <figcaption id="proof-caption">Both devices keep readable SQLite. The relay receives routing metadata, a nonce, and ciphertext — never the row.</figcaption>
+      <figcaption id="proof-caption">Both devices keep readable SQLite. The relay receives routing metadata, a nonce, and ciphertext. <a href="demo.html">Try the live demo</a>.</figcaption>
     </figure>
 
     <section class="landing-quickstart" aria-labelledby="landing-quickstart-title">
@@ -691,70 +694,29 @@ function landingHtml(assetVersion: string, quickstart: string): string {
 `;
 }
 
-const SHOWCASE_PRODUCTS = [
-  {
-    name: "Simply Finance",
-    domain: "simplyfinance.app",
-    url: SIMPLY_FINANCE_URL,
-    relationship: "Powered by SimplySync",
-    description:
-      "A private, manual-first money app that keeps recorded transactions useful offline and offers optional end-to-end encrypted sync.",
-  },
-  {
-    name: "Simply Notes",
-    domain: "notes.simplysync.org",
-    url: SIMPLYNOTES_URL,
-    relationship: "Powered by SimplySync",
-    description:
-      "Private notes for iPhone, iPad and Mac. Every note lives on the device first; sync is optional and end-to-end encrypted. Free, no account. Public beta on TestFlight.",
-  },
-  {
-    name: "Goalist",
-    domain: "goalist.app",
-    url: GOALIST_URL,
-    relationship: "From the same maker",
-    description:
-      "A free, private, local-first goal and task app on the web that turns one meaningful goal into visible daily progress, with optional end-to-end encrypted sync.",
-  },
-] as const;
-
-function showcaseHtml(assetVersion: string): string {
-  const pageTitle = `Showcase · ${SITE_TITLE}`;
+function appsHtml(assetVersion: string): string {
+  const pageTitle = `Personal apps · ${SITE_TITLE}`;
   const description =
-    "Simply Finance, Simply Notes and Goalist: three local-first products from the same maker.";
-  const canonical = canonicalUrl("showcase.html");
-  const products = SHOWCASE_PRODUCTS.map(
-    (product) => `<article class="showcase-entry">
-      <header class="showcase-product">
-        <h2>${product.name}</h2>
-        <p>${product.domain}</p>
-      </header>
-      <div class="showcase-detail">
-        <p>${product.description}</p>
-        <div class="showcase-action">
-          <span>${product.relationship}</span>
-          <a href="${product.url}">Visit ${product.name} <span aria-hidden="true">↗</span></a>
-        </div>
-      </div>
-    </article>`,
-  ).join("\n    ");
-
+    "Explore Simply Finance, Goalist, Simply Notes, and Simply Mail, and help choose which free personal app we build next.";
+  const canonical = canonicalUrl("apps.html");
   return `<!doctype html>
 <html lang="en">
 <head>
   ${pageHead({ title: pageTitle, description, canonical, assetVersion })}
 </head>
-<body class="showcase-page">
+<body class="apps-page">
   <a class="skip-link" href="#content">Skip to content</a>
-  ${renderTopbar(false)}
-  <main id="content" class="showcase-main">
-    <header class="showcase-intro">
-      <h1>Products</h1>
-      <p>Three local-first products from the same maker. Simply Finance and Simply Notes are powered by SimplySync; Goalist is a related goal and task product.</p>
-    </header>
-    <section class="showcase-list" aria-label="Product showcase">
-      ${products}
-    </section>
+  ${renderTopbar(false, "apps")}
+  <main id="content" class="apps-main">
+    ${renderPersonalApps()}
+    <div class="apps-next">
+      ${renderCommunity(REPO_URL)}
+      <section class="apps-build" aria-labelledby="build-app-title">
+        <h2 id="build-app-title">Building your own app?</h2>
+        <p>Simply Finance and Simply Notes use SimplySync to keep local edits in sync across devices. You can use the same open-source library in your app.</p>
+        <a class="apps-link" href="guide.html">Build with SimplySync <span aria-hidden="true">→</span></a>
+      </section>
+    </div>
   </main>
   ${renderFooter("home-footer")}
   ${SITE_SCRIPT}
@@ -1161,12 +1123,31 @@ async function build(): Promise<void> {
     "utf8",
   );
   console.log("  dedicated landing page → dist/index.html");
+  await cp(join(here, "app-icons"), join(distDir, "app-icons"), { recursive: true });
+  await writeFile(join(distDir, "apps.html"), appsHtml(assetVersion), "utf8");
+  // Pages applies these redirects before serving assets. Also keep an HTML
+  // fallback for static hosts that do not process _redirects.
   await writeFile(
-    join(distDir, "showcase.html"),
-    showcaseHtml(assetVersion),
+    join(distDir, "_redirects"),
+    "/showcase /apps 301\n/showcase.html /apps 301\n",
     "utf8",
   );
-  console.log("  product showcase → dist/showcase.html");
+  await writeFile(
+    join(distDir, "showcase.html"),
+    `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Personal apps · ${SITE_TITLE}</title>
+  <link rel="canonical" href="${canonicalUrl("apps.html")}" />
+  <meta http-equiv="refresh" content="0; url=apps.html" />
+</head>
+<body><a href="apps.html">Explore the apps</a></body>
+</html>
+`,
+    "utf8",
+  );
+  console.log("  personal apps → dist/apps.html");
 
   // styles.css and demo.css both @import this shared token layer.
   await writeFile(
@@ -1202,7 +1183,7 @@ async function build(): Promise<void> {
   await writeFile(join(distDir, "llms-full.txt"), corpus, "utf8");
   const sitemapEntries = [
     "index.html",
-    "showcase.html",
+    "apps.html",
     ...allPages.map((page) => page.out),
     "demo.html",
   ]
@@ -1222,7 +1203,7 @@ async function build(): Promise<void> {
 
   await buildDemo(assetVersion, versionedDemoCss);
 
-  console.log(`\nBuilt landing + showcase + ${allPages.length} docs pages + demo → ${distDir}`);
+  console.log(`\nBuilt landing + apps + ${allPages.length} docs pages + demo → ${distDir}`);
 }
 
 await build();

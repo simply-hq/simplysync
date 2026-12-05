@@ -14,15 +14,20 @@ bun run docs:dev   # (from repo root) build, then preview on http://localhost:42
 From this directory you can also run `bun run build`, `bun run serve`, or
 `bun run dev` directly.
 
+Run `bunx turbo run test --filter=@simplysync/docs` from the repository root to
+build the site and check the directory redirects and community links.
+
 ## How it works
 
 `build.ts` reads each page in `docs/local-first/`, renders it with `marked`
 (GFM), adds heading anchors + an on-this-page table of contents, rewrites links
 (inter-doc links → `.html`, cross-repo links → GitHub blob URLs), and wraps the
 result in the shared light/dark theme (`styles.css`). The builder also emits the
-finite product landing page, the two-product Showcase, and the interactive
+homepage, the personal apps directory at `/apps`, and the interactive
 **Demo** SPA (source in `../todolist/web/`) with Bun's bundler. Output lands in
-`dist/` as plain static files plus a `404.html`.
+`dist/` as plain static files plus a `404.html`. Old `/showcase` and
+`/showcase.html` links redirect to the apps directory. Edit product entries in `personal-apps.ts` and
+the GitHub idea and voting links in `community.ts`.
 
 ## Adding a page
 

@@ -8,6 +8,10 @@ Bun.serve({
   port,
   async fetch(request) {
     const url = new URL(request.url);
+    if (url.pathname === "/showcase" || url.pathname === "/showcase.html") {
+      url.pathname = "/apps";
+      return Response.redirect(url.toString(), 301);
+    }
     let pathname = url.pathname === "/" ? "/index.html" : url.pathname;
     if (!pathname.includes(".")) pathname += ".html";
 
