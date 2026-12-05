@@ -34,12 +34,3 @@ the GitHub idea and voting links in `community.ts`.
 1. Add the markdown file to `docs/local-first/`.
 2. Add an entry to the `pages` array in `build.ts` (`src`, `out`, `nav`).
 3. Rebuild.
-
-## Production publishing
-
-The Publish documentation workflow builds the site on pushes to `main` in
-`simplysync/simplysync`. GitHub Pages and the Cloudflare Pages project
-`simplysync-docs` receive the same build. The Cloudflare job uses
-`CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` from the
-`cloudflare-pages` GitHub environment. The API token requires Account →
-Cloudflare Pages → Edit for the account that owns the project.
