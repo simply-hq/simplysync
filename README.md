@@ -252,6 +252,10 @@ repository* instead read [`AGENTS.md`](AGENTS.md). Ask an agent to use the
 repo-owned `clone-simplysync` skill for requests such as “give me only the React
 Native example.”
 
+## Support SimplySync
+
+If SimplySync is useful to you, you can [support its development via PayPal](https://paypal.me/ecooo).
+
 ## Credits
 
 SimplySync is heavily inspired by [Evolu](https://evolu.dev), an established
