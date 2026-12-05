@@ -88,7 +88,7 @@ the HTTP API. Adjust the schedule in `wrangler.toml`.
 
 ```bash
 # From an empty directory, clone only the Cloudflare relay source.
-curl -fsSL https://raw.githubusercontent.com/simply-hq/simplysync/main/clone-simplysync.sh |
+curl -fsSL https://raw.githubusercontent.com/simplysync/simplysync/main/clone-simplysync.sh |
   sh -s -- relay-cloudflare simplysync-cloudflare-relay
 cd simplysync-cloudflare-relay
 bun install --no-save

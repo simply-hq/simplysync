@@ -13,6 +13,12 @@ devices. The relay helps deliver those changes, but cannot read them.
 SimplySync is open-source infrastructure for people building apps. It is not a
 standalone cloud-drive app for end users.
 
+The project lives at [simplysync/simplysync](https://github.com/simplysync/simplysync).
+Read the [developer guide](docs/local-first/README.md) or
+[browse the docs site](https://simplysync.github.io/simplysync/docs.html).
+Open issues and pull requests in the canonical repository.
+[simply-hq/simplysync](https://github.com/simply-hq/simplysync) mirrors its Git branches and tags.
+
 ## How it works
 
 1. **The app saves locally.** Reads and writes happen in a SQLite database on
@@ -63,7 +69,7 @@ needs Git, Bun, and either Xcode or Android Studio.
 
 ```sh
 # Clone only Expo/React Native and its source dependencies.
-curl -fsSL https://raw.githubusercontent.com/simply-hq/simplysync/main/clone-simplysync.sh |
+curl -fsSL https://raw.githubusercontent.com/simplysync/simplysync/main/clone-simplysync.sh |
   sh -s -- react-native simplysync-mobile
 cd simplysync-mobile
 

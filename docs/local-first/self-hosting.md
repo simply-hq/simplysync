@@ -58,7 +58,7 @@ Cloudflare provides HTTPS for the public relay address.
 ### One setup command from a selective clone
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/simply-hq/simplysync/main/clone-simplysync.sh |
+curl -fsSL https://raw.githubusercontent.com/simplysync/simplysync/main/clone-simplysync.sh |
   sh -s -- relay-cloudflare simplysync-cloudflare-relay
 cd simplysync-cloudflare-relay
 bun install --no-save
@@ -116,7 +116,7 @@ relay does, so apps need no changes — point them at its URL.
 ### With Docker
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/simply-hq/simplysync/main/clone-simplysync.sh |
+curl -fsSL https://raw.githubusercontent.com/simplysync/simplysync/main/clone-simplysync.sh |
   sh -s -- relay-go simplysync-relay
 cd simplysync-relay/apps/relay-go
 docker compose up -d                  # builds the image, serves port 4100

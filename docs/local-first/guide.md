@@ -47,7 +47,7 @@ sh clone-simplysync.sh cli my-cli-app
 ```
 
 From an empty directory, pipe the same script from
-`https://raw.githubusercontent.com/simply-hq/simplysync/main/clone-simplysync.sh`.
+`https://raw.githubusercontent.com/simplysync/simplysync/main/clone-simplysync.sh`.
 From a full checkout, use `bun run clone <preset> <destination>`.
 
 Use `@simplysync/engine` without the React source module in another UI

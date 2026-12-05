@@ -2,7 +2,7 @@
 
 set -eu
 
-DEFAULT_REPOSITORY="https://github.com/simply-hq/simplysync.git"
+DEFAULT_REPOSITORY="https://github.com/simplysync/simplysync.git"
 DEFAULT_REF="main"
 
 usage() {
@@ -33,7 +33,7 @@ Examples:
   sh clone-simplysync.sh --repo git@github.com:me/simplysync.git swift ios-sync
 
 From an empty directory:
-  curl -fsSL https://raw.githubusercontent.com/simply-hq/simplysync/main/clone-simplysync.sh |
+  curl -fsSL https://raw.githubusercontent.com/simplysync/simplysync/main/clone-simplysync.sh |
     sh -s -- react-native my-todo
 EOF
 }

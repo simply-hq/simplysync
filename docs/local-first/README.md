@@ -37,7 +37,7 @@ needs Git, Bun, and either Xcode or Android Studio.
 
 ```sh
 # Clone only Expo/React Native and its source dependencies.
-curl -fsSL https://raw.githubusercontent.com/simply-hq/simplysync/main/clone-simplysync.sh |
+curl -fsSL https://raw.githubusercontent.com/simplysync/simplysync/main/clone-simplysync.sh |
   sh -s -- react-native simplysync-mobile
 cd simplysync-mobile
 

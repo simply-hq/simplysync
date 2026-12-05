@@ -128,10 +128,6 @@ const docsDir = join(repoRoot, "docs", "local-first");
 const distDir = join(here, "dist");
 const todoWebDir = join(repoRoot, "apps", "todolist", "web");
 
-// Cross-repo links (../../packages/…, ../../apps/…) resolve to GitHub once merged.
-const REPO_BLOB_BASE =
-  "https://github.com/simply-hq/simplysync/blob/main";
-
 const SITE_TITLE = "SimplySync";
 const SITE_ORIGIN = "https://simplysync.org";
 const SITE_DESCRIPTION =
@@ -139,7 +135,8 @@ const SITE_DESCRIPTION =
 const OG_SITE_NAME = "SimplySync";
 const ORGANIZATION_URL = "https://github.com/simplysync";
 const SIMPLYSYNC_CLOUD_URL = "https://cloud.simplysync.org/";
-const REPO_URL = "https://github.com/simply-hq/simplysync";
+const REPO_URL = `${ORGANIZATION_URL}/simplysync`;
+const REPO_BLOB_BASE = `${REPO_URL}/blob/main`;
 // The mark on the Simply family's blue icon gradient, drawn in CSS (.app-icon).
 const BRAND_MARK = `<span class="app-icon app-icon-sm" aria-hidden="true"></span>`;
 const APP_ICON_LINK = `<a class="app-icon-link" href="index.html" aria-label="SimplySync home"><span class="app-icon" aria-hidden="true"></span></a>`;

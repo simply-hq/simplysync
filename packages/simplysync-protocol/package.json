@@ -6,7 +6,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/simply-hq/simplysync.git",
+    "url": "git+https://github.com/simplysync/simplysync.git",
     "directory": "packages/simplysync-protocol"
   },
   "keywords": ["local-first", "offline-first", "sync", "encryption", "e2ee"],
