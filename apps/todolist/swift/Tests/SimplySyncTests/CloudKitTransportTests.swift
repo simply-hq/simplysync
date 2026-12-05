@@ -62,5 +62,41 @@ final class CloudKitTransportTests: XCTestCase {
         XCTAssertNil(factory("https://relay.example.com", identity))
         XCTAssertEqual(CloudKitTransport.base, "icloud")
     }
+
+    func testABlobChunkIsNamedByItsHashInTheOwnersZone() {
+        // Base64url hashes can start with "_", which CloudKit refuses as a record name.
+        let id = CloudKitBlobStore.recordID("_abc-123", zoneID: zone)
+        XCTAssertEqual(id.recordName, "blob-_abc-123")
+        XCTAssertEqual(id.zoneID.zoneName, "simplysync-owner-1", "same zone as the event log")
+        XCTAssertEqual(CloudKitBlobStore.recordType, "SyncBlob")
+    }
+
+    func testTheBlobStoreFollowsTheConfiguredTransport() throws {
+        let identity = try IdentityDeriver.derive(from: IdentityDeriver.createRecoveryKey())
+        func store(_ base: String) -> (any BlobStore)? {
+            CloudKitTransport.blobStore(for: base, identity: identity, containerIdentifier: "iCloud.com.example.app")
+        }
+        let icloud = try XCTUnwrap(store(CloudKitTransport.base) as? CloudKitBlobStore)
+        XCTAssertEqual(icloud.zoneID, CloudKitTransport.zoneID(forOwner: identity.ownerId, prefix: "simplysync-"))
+        XCTAssertEqual(icloud.containerIdentifier, "iCloud.com.example.app")
+
+        let relay = try XCTUnwrap(store("https://relay.example.com") as? RelayClient)
+        XCTAssertEqual(relay.baseURL.absoluteString, "https://relay.example.com")
+        XCTAssertEqual(relay.ownerId, identity.ownerId)
+        XCTAssertEqual(relay.relayAuth, identity.relayAuth)
+
+        XCTAssertNil(store(""))
+        XCTAssertNil(store("not a relay"))
+    }
+
+    func testABlobWhoseBytesDoNotMatchItsHashIsRefusedBeforeCloudKit() async {
+        let store = CloudKitBlobStore(containerIdentifier: "iCloud.com.example.app", ownerId: "owner-1")
+        do {
+            try await store.putBlob("not-the-hash", Data("chunk".utf8))
+            XCTFail("expected a refusal")
+        } catch {
+            XCTAssertEqual((error as? SyncTransportFailure)?.kind, "badRequest")
+        }
+    }
 }
 #endif

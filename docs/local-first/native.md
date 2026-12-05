@@ -76,7 +76,7 @@ This is the state of `main`; "No" means the API does not exist in that engine.
 | Retain a payload's unknown columns and fill them after an upgrade | Yes | No: unknown columns are dropped | No: unknown columns are dropped |
 | Encrypted DB export/import in the engine | `exportDatabase` / `importDatabase` | `exportDatabase` / `importDatabase` (same file format as TypeScript) | `exportDatabase` / `importDatabase` (same file format as TypeScript) |
 | Re-key to a new owner, keeping local data | `rekeyAppOwner` / `closePreviousAppOwner` | `rekeyAppOwner` / `closePreviousAppOwner` | `rekeyAppOwner` / `closePreviousAppOwner` |
-| Encrypted blobs | Protocol primitives only (`encryptBlob`, `decryptBlob`); the app uploads and downloads chunks | Kit primitives only (`Blob.encrypt`, `Blob.decrypt`, `RelayClient.putBlob` / `hasBlob` / `getBlob`); the app stores manifests and moves chunks | Kit primitives only (`Blob.encrypt`, `Blob.decrypt`, `RelayClient.putBlob` / `hasBlob` / `getBlob`), as in Swift |
+| Encrypted blobs | Protocol primitives only (`encryptBlob`, `decryptBlob`); the app uploads and downloads chunks | Kit primitives only (`Blob.encrypt`, `Blob.decrypt`, and a `BlobStore` with `hasBlob` / `putBlob` / `getBlob`: `RelayClient`, or `CloudKitBlobStore` for [iCloud](./icloud.md#blobs-attachments)); the app stores manifests and moves chunks | Kit primitives only (`Blob.encrypt`, `Blob.decrypt`, `RelayClient.putBlob` / `hasBlob` / `getBlob`); no iCloud store |
 | Local tombstone purge (only in a database that never used a relay; tombstones are retained in a synced database on every engine) | `purgeDeleted`, `purgeRows` | `purgeDeleted` | `purgeDeleted` |
 | Relay stream-compaction queue (`_sync_purge`) | Yes (drains entries from older versions) | No | No |
 | Sync log, public pending-outbox count | `getSyncLog`, `getPendingOutboxCount` | No | No |
@@ -113,6 +113,7 @@ has the complete dependency and engine setup.
 | `HLC.swift` | The Hybrid Logical Clock string + a monotonic `HLCClock`. |
 | `RelayClient.swift` | `push` / `pull` against `/v1/events` over `URLSession` (async/await); the `SyncTransport` protocol. |
 | `CloudKitTransport.swift` | The log in the user's iCloud instead of a relay; Apple platforms only. See [iCloud sync](./icloud.md). |
+| `CloudKitBlobStore.swift` | Encrypted blob chunks in the same iCloud zone, and `CloudKitTransport.blobStore(for:…)` to pick iCloud or a relay; Apple platforms only. |
 
 ```swift
 // Derive once from a recovery key or a BIP39 phrase (auto-detected).

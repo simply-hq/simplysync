@@ -80,7 +80,7 @@ public struct CloudKitTransport: SyncTransport {
 
     public func push(_ events: [SyncEnvelope]) async throws -> RelayClient.PushResult {
         guard !events.isEmpty else { return RelayClient.PushResult(accepted: 0, duplicate: 0) }
-        try await ensureZone()
+        try await Self.ensureZone(zoneID, in: database)
         let encoder = JSONEncoder()
         var accepted = 0
         var duplicate = 0
@@ -165,7 +165,7 @@ public struct CloudKitTransport: SyncTransport {
         return status == .available
     }
 
-    /// Remove every parked event for this owner (a "Delete iCloud copy" button).
+    /// Remove every parked event and blob chunk for this owner (a "Delete iCloud copy" button).
     /// A zone that is already gone counts as deleted. Local data is untouched.
     public func deleteEverything() async throws {
         let outcome: (saveResults: [CKRecordZone.ID: Result<CKRecordZone, Error>],
@@ -185,14 +185,15 @@ public struct CloudKitTransport: SyncTransport {
 
     /// The zone must exist before the first save. Created once per process per
     /// owner; saving an existing zone is idempotent on CloudKit's side anyway.
-    private func ensureZone() async throws {
-        guard !Self.ensuredZones.contains(zoneID.zoneName) else { return }
+    /// Shared with `CloudKitBlobStore`, which saves into the same zone.
+    static func ensureZone(_ zoneID: CKRecordZone.ID, in database: CKDatabase) async throws {
+        guard !ensuredZones.contains(zoneID.zoneName) else { return }
         do {
             _ = try await database.modifyRecordZones(saving: [CKRecordZone(zoneID: zoneID)], deleting: [])
         } catch {
             throw Self.failure(for: error)
         }
-        Self.ensuredZones.insert(zoneID.zoneName)
+        ensuredZones.insert(zoneID.zoneName)
     }
 
     private final class EnsuredZones: @unchecked Sendable {

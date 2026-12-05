@@ -598,7 +598,11 @@ phrase without typing it.
   resolves `ready`; read `engine.refusal` / `getRefusal()` instead of catching
   a `SyncInitError`. It stays resolved after recovery, and the refusal clears.
 - **Blobs are kit-level, caller-managed** (as in TypeScript): `Blob.encrypt` /
-  `decryptChunk` / `decrypt` and `RelayClient.putBlob` / `hasBlob` / `getBlob`.
+  `decryptChunk` / `decrypt` and a `BlobStore` (`hasBlob` / `putBlob` /
+  `getBlob`): `RelayClient`, or `CloudKitBlobStore` when syncing through
+  [iCloud](./icloud.md#blobs-attachments).
+  `CloudKitTransport.blobStore(for:identity:containerIdentifier:)` picks the
+  one matching a configured transport.
   Storing the manifest, queueing uploads and caching chunks is the app's job.
 - **Not ported:** the fluent index builder. The protocol, schema, mutations, queries,
   identity, relay sync, and LWW are all here.

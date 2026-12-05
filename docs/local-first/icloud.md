@@ -26,6 +26,7 @@ iCloud and a relay side by side; each receives a full copy of the log.
 | Storage limit | Per-owner relay quota, 1 GiB by default | The user's iCloud storage plan |
 | Who can read the data | Nobody: ciphertext only | Nobody: ciphertext only |
 | Access control | `relayAuth` bearer token from the recovery phrase | The user's Apple ID |
+| Encrypted blobs | `/v1/blobs/:hash` via `RelayClient` | `SyncBlob` records via `CloudKitBlobStore` |
 | Stream compaction | `POST /v1/streams/compact` | Not yet |
 | Status and usage | `GET /v1/status` with quota numbers | Last sync outcome only |
 
@@ -97,12 +98,42 @@ It behaves like a relay at every step the engine relies on:
   pass succeeded, with no usage numbers.
 
 To remove an owner's iCloud copy, for example behind a "Delete iCloud copy"
-button, delete its zone. Local data is untouched.
+button, delete its zone. Its blob chunks go with it. Local data is untouched.
 
 ```swift
 try await CloudKitTransport(containerIdentifier: container, ownerId: ownerId)
     .deleteEverything()
 ```
+
+## Blobs (attachments)
+
+Encrypted blob chunks from `Blob.encrypt` can live in iCloud too, next to the
+log in the owner's zone. `CloudKitBlobStore` and `RelayClient` both conform to
+`BlobStore` (`hasBlob`, `putBlob`, `getBlob` by chunk hash), so an app moves
+chunks the same way whichever transport the user picked. Ask for the store that
+matches a configured `Transport(url:)` base:
+
+```swift
+// base is CloudKitTransport.base or a relay URL
+if let store = CloudKitTransport.blobStore(for: base, identity: identity,
+                                           containerIdentifier: container) {
+    for chunk in blob.chunks { try await store.putBlob(chunk.hash, chunk.bytes) }
+    let stored = try await store.getBlob(blob.manifest.chunks[0].hash)
+}
+```
+
+| CloudKit concept | Value |
+| --- | --- |
+| Zone | The log's zone, `simplysync-<ownerId>` |
+| Record type | `SyncBlob` |
+| Record name | `blob-<hash>`; CloudKit refuses names that start with `_`, and a base64url hash can |
+| Fields | `chunk`, an asset holding the stored bytes (`nonce ‖ ciphertext`) |
+
+It behaves like a relay's blob store: a chunk that is already parked counts as
+stored, a missing chunk or zone reads as `nil`, bytes that do not match their
+hash are refused, and errors map as in the table below. Manifests still sync as
+ordinary rows; only the chunks move this way. Relay blob storage is unchanged,
+and the TypeScript and Kotlin kits have no CloudKit blob store.
 
 ## Errors
 
@@ -125,13 +156,14 @@ A transport of your own can do the same by throwing
 ## Production schema
 
 CloudKit has two environments. In **Development**, which debug builds use, the
-`SyncEvent` record type is created automatically on the first save. In
+`SyncEvent` and `SyncBlob` record types are created automatically on the
+first save. In
 **Production**, which TestFlight and App Store builds use, record types are
-never created on the fly: every push from a release build fails until the
-schema is deployed.
+never created on the fly: every push and blob upload from a release build
+fails until the schema is deployed.
 
 1. Run a debug build signed in to iCloud and sync once, so Development learns
-   the record type. Or import this schema with `xcrun cktool import-schema`:
+   the record types (add an attachment too, for `SyncBlob`). Or import this schema with `xcrun cktool import-schema`:
 
    ```
    DEFINE SCHEMA
@@ -146,6 +178,19 @@ schema is deployed.
            createdAt       STRING,
            envelope        STRING,
            streamId        STRING,
+           GRANT WRITE TO "_creator",
+           GRANT CREATE TO "_icloud",
+           GRANT READ TO "_world"
+       );
+
+       RECORD TYPE SyncBlob (
+           "___createTime" TIMESTAMP,
+           "___createdBy"  REFERENCE,
+           "___etag"       STRING,
+           "___modTime"    TIMESTAMP,
+           "___modifiedBy" REFERENCE,
+           "___recordID"   REFERENCE QUERYABLE,
+           chunk           ASSET,
            GRANT WRITE TO "_creator",
            GRANT CREATE TO "_icloud",
            GRANT READ TO "_world"
@@ -203,7 +248,8 @@ The same metadata a relay sees, and nothing more:
 - owner ids, in the zone name and in every envelope header;
 - device ids, event ids with their HLC timestamps, and `createdAt`;
 - `streamId`, a stable pseudonymous key per logical row;
-- event counts and sizes.
+- event counts and sizes, and the number and sizes of blob chunks with their
+  hashes.
 
 Apple cannot read payloads, because the data key never leaves the user's
 devices. As the developer, you cannot read a user's private database at all.

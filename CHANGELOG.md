@@ -22,6 +22,16 @@ operators) observe without any code change on their side.
   `Blob.decrypt`) and `RelayClient.putBlob` / `hasBlob` / `getBlob`, byte
   compatible with the TypeScript `encryptBlob` format. Kit-level and
   caller-managed, as in TypeScript. (#9)
+- Swift kit: blob chunks can sync through iCloud. A `BlobStore` protocol
+  (`hasBlob` / `putBlob` / `getBlob` by chunk hash) with two stores:
+  `RelayClient`, unchanged, and `CloudKitBlobStore`, which parks each chunk as
+  a `SyncBlob` record (record name `blob-<hash>`, one `chunk` asset) in the
+  owner's existing iCloud zone, so "Delete iCloud copy" removes chunks too.
+  `CloudKitTransport.blobStore(for:identity:containerIdentifier:)` returns the
+  store for a configured transport base. Apps on iCloud must deploy the
+  `SyncBlob` record type to Production; see `docs/local-first/icloud.md`.
+  Swift only: relay blob storage and the TypeScript and Kotlin kits are
+  unchanged.
 - Kotlin kit: the same encrypted blob primitives (`Blob.encrypt`,
   `Blob.decryptChunk`, `Blob.decrypt`) and `RelayClient.putBlob` / `hasBlob` /
   `getBlob`, byte compatible with TypeScript and Swift.
