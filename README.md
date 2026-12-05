@@ -51,6 +51,11 @@ Use it for private, single-user apps such as notes, journals, personal finance,
 health trackers, or other tools that should work offline and sync across a
 person's own devices.
 
+[Simply Finance](https://simplyfinance.app/?utm_source=github&utm_medium=referral&utm_campaign=simplysync_readme) uses this approach for budgeting on
+iPhone, iPad, and Android. Expenses and budgets work offline. When a user
+chooses SimplySync, encrypted changes sync through a relay they host or a
+managed relay.
+
 Choose a different approach if the app needs:
 
 - live collaboration between several people;
