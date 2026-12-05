@@ -135,9 +135,50 @@ const SITE_DESCRIPTION =
   "Documentation for SimplySync, the app-owned, end-to-end-encrypted local-first sync engine.";
 const OG_SITE_NAME = "SimplySync";
 const SIMPLY_FINANCE_URL = "https://simplyfinance.app/";
+const SIMPLYNOTES_URL = "https://notes.simplysync.org/";
 const GOALIST_URL = "https://goalist.app/";
 const SIMPLYSYNC_CLOUD_URL = "https://cloud.simplysync.org/";
-const BRAND_MARK = `<span class="brand-mark" aria-hidden="true"></span>`;
+const REPO_URL = "https://github.com/simply-hq/simplysync";
+// The mark on the Simply family's blue icon gradient, drawn in CSS (.app-icon).
+const BRAND_MARK = `<span class="app-icon app-icon-sm" aria-hidden="true"></span>`;
+const APP_ICON_LINK = `<a class="app-icon-link" href="index.html" aria-label="SimplySync home"><span class="app-icon" aria-hidden="true"></span></a>`;
+
+const SEARCH_BUTTON = `<button class="search-trigger" type="button" aria-haspopup="dialog" onclick="window.ssOpenSearch()"><svg aria-hidden="true" viewBox="0 0 20 20"><circle cx="8.75" cy="8.75" r="5.25"/><path d="m12.75 12.75 4 4"/></svg><span>Search</span><kbd>⌘K</kbd></button>`;
+
+// Filled by SEARCH_SCRIPT from search.json, which the build writes from the
+// rendered pages, so results always match the published text.
+const SEARCH_DIALOG = `<dialog class="search-dialog" aria-label="Search the docs">
+    <div class="search-field">
+      <svg aria-hidden="true" viewBox="0 0 20 20"><circle cx="8.75" cy="8.75" r="5.25"/><path d="m12.75 12.75 4 4"/></svg>
+      <input type="search" placeholder="Search the docs" autocomplete="off" spellcheck="false" aria-label="Search the docs" aria-controls="search-results" />
+      <button class="search-close" type="button" onclick="this.closest('dialog').close()">esc</button>
+    </div>
+    <div id="search-results" class="search-results" role="listbox" aria-label="Results"></div>
+  </dialog>`;
+
+// Every section of every page is one entry; a query matches an entry when each
+// word appears in its title or text. Title matches rank first. Loaded on first
+// open, so pages that never search never fetch the index.
+const SEARCH_SCRIPT = `<script>(function(){
+  var dialog=document.querySelector('.search-dialog');if(!dialog)return;
+  var input=dialog.querySelector('input'),list=dialog.querySelector('.search-results'),index=null,loading=null,hits=[],active=0;
+  function load(){if(index)return Promise.resolve(index);if(!loading)loading=fetch('search.json').then(function(r){if(!r.ok)throw new Error(String(r.status));return r.json()}).then(function(data){index=data.map(function(e){return{p:e.p,t:e.t,u:e.u,x:e.x,lt:e.t.toLowerCase(),lx:e.x.toLowerCase()}});return index}).catch(function(){loading=null;list.innerHTML='<p class="search-empty">Search could not load. Check your connection and try again.</p>';return null});return loading}
+  function esc(s){return s.replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
+  function mark(text,re){var out='',last=0;text.replace(re,function(m,i){out+=esc(text.slice(last,i))+'<mark>'+esc(m)+'</mark>';last=i+m.length;return m});return out+esc(text.slice(last))}
+  function snippet(e,terms){var at=-1;terms.forEach(function(t){var i=e.lx.indexOf(t);if(i>=0&&(at<0||i<at))at=i});if(at<0)at=0;var start=Math.max(0,at-50);var s=e.x.slice(start,start+170);return(start>0?'…':'')+s+(start+170<e.x.length?'…':'')}
+  function select(i){var items=list.querySelectorAll('.search-hit');if(!items.length)return;active=(i+items.length)%items.length;items.forEach(function(el,n){var on=n===active;el.classList.toggle('active',on);el.setAttribute('aria-selected',String(on))});items[active].scrollIntoView({block:'nearest'})}
+  function run(){var q=input.value.trim().toLowerCase();if(!index)return;if(!q){list.innerHTML='';hits=[];return}
+    var terms=q.split(/\\s+/).filter(Boolean);var re=new RegExp(terms.map(function(t){return t.replace(/[.*+?^$()|[\\]\\\\{}]/g,'\\\\$&')}).join('|'),'gi');
+    hits=index.filter(function(e){return terms.every(function(t){return e.lt.indexOf(t)>=0||e.lx.indexOf(t)>=0})}).map(function(e,n){return{e:e,n:n,s:terms.every(function(t){return e.lt.indexOf(t)>=0})?0:1}}).sort(function(a,b){return a.s-b.s||a.n-b.n}).slice(0,30).map(function(h){return h.e});
+    if(!hits.length){list.innerHTML='<p class="search-empty">No results for “'+esc(input.value.trim())+'”</p>';return}
+    var html='',page='';hits.forEach(function(e){if(e.p!==page){page=e.p;html+='<p class="search-group">'+esc(page)+'</p>'}html+='<a class="search-hit" role="option" href="'+e.u+'"><span class="search-hit-title">'+mark(e.t,re)+'</span><span class="search-hit-text">'+mark(snippet(e,terms),re)+'</span></a>'});
+    list.innerHTML=html;select(0)}
+  window.ssOpenSearch=function(){if(window.ssToggleNav)window.ssToggleNav(false);if(!dialog.open)dialog.showModal();input.focus();input.select();load().then(run)};
+  input.addEventListener('input',function(){load().then(run)});
+  dialog.addEventListener('keydown',function(ev){if(ev.key==='ArrowDown'){ev.preventDefault();select(active+1)}else if(ev.key==='ArrowUp'){ev.preventDefault();select(active-1)}else if(ev.key==='Enter'&&hits[active]){ev.preventDefault();dialog.close();location.href=hits[active].u}});
+  dialog.addEventListener('click',function(ev){if(ev.target===dialog||(ev.target.closest&&ev.target.closest('.search-hit')))dialog.close()});
+  document.addEventListener('keydown',function(ev){var typing=/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement&&document.activeElement.tagName||'');if((ev.key==='k'||ev.key==='K')&&(ev.metaKey||ev.ctrlKey)){ev.preventDefault();window.ssOpenSearch()}else if(ev.key==='/'&&!typing&&!dialog.open){ev.preventDefault();window.ssOpenSearch()}});
+})();</script>`;
 
 // Sets data-theme before first paint to avoid a flash: stored choice wins,
 // otherwise follow the OS preference.
@@ -159,8 +200,8 @@ const SITE_SCRIPT = `<script>(function(){
   var themeButton=document.querySelector('.theme-toggle');if(themeButton){themeButton.setAttribute('aria-label','Switch to '+(root.getAttribute('data-theme')==='dark'?'light':'dark')+' theme');}
   document.addEventListener('keydown',function(event){if(event.key==='Escape')window.ssToggleNav(false)});
   document.addEventListener('click',function(event){var target=event.target;if(target&&target.closest&&target.closest('.nav-sub-link'))window.ssToggleNav(false)});
-  var links=Array.prototype.slice.call(document.querySelectorAll('.toc a'));
-  if('IntersectionObserver' in window&&links.length){var byId=new Map(links.map(function(link){return[link.getAttribute('href').slice(1),link]}));var subs=Array.prototype.slice.call(document.querySelectorAll('.nav-sub-link'));var setCurrent=function(id){links.forEach(function(link){var active=link===byId.get(id);link.classList.toggle('current',active);if(active)link.setAttribute('aria-current','location');else link.removeAttribute('aria-current')});var rail=byId.get(id);var section=rail?rail.getAttribute('data-section'):id;subs.forEach(function(link){link.classList.toggle('current',link.getAttribute('data-nav-section')===section)})};var observer=new IntersectionObserver(function(entries){entries.forEach(function(entry){if(entry.isIntersecting)setCurrent(entry.target.id)})},{rootMargin:'-18% 0px -68% 0px'});byId.forEach(function(_link,id){var heading=document.getElementById(id);if(heading)observer.observe(heading)});setCurrent(links[0].getAttribute('href').slice(1));}
+  var subs=Array.prototype.slice.call(document.querySelectorAll('.nav-sub-link'));
+  if('IntersectionObserver' in window&&subs.length){var setCurrent=function(id){subs.forEach(function(link){var on=link.getAttribute('data-nav-section')===id;link.classList.toggle('current',on);if(on)link.setAttribute('aria-current','location');else link.removeAttribute('aria-current')})};var observer=new IntersectionObserver(function(entries){entries.forEach(function(entry){if(entry.isIntersecting)setCurrent(entry.target.id)})},{rootMargin:'-18% 0px -68% 0px'});subs.forEach(function(link){var heading=document.getElementById(link.getAttribute('data-nav-section'));if(heading)observer.observe(heading)});setCurrent(subs[0].getAttribute('data-nav-section'));}
 })();</script>`;
 
 interface LangTab {
@@ -282,6 +323,51 @@ function addHeadingAnchors(html: string): { html: string; toc: TocEntry[] } {
   return { html: withIds, toc };
 }
 
+// One search entry per page section: p = page, t = section heading, u = link,
+// x = the section's plain text. Written to dist/search.json for SEARCH_SCRIPT.
+interface SearchEntry {
+  readonly p: string;
+  readonly t: string;
+  readonly u: string;
+  readonly x: string;
+}
+
+function plainText(html: string): string {
+  return stripTags(html)
+    .replace(/&#x([0-9a-f]+);/gi, (_m, hex: string) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_m, dec: string) => String.fromCodePoint(Number(dec)))
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&nbsp;/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function searchEntries(page: string, out: string, html: string): SearchEntry[] {
+  const entries: SearchEntry[] = [];
+  let heading = page;
+  let url = out;
+  let text = "";
+  const flush = () => {
+    const x = plainText(text);
+    if (x || heading !== page) entries.push({ p: page, t: heading, u: url, x });
+  };
+  for (const part of html.split(/(<h[123][^>]*>[\s\S]*?<\/h[123]>)/)) {
+    const match = part.match(/^<h([123])(?: id="([^"]+)")?>([\s\S]*?)<\/h\1>$/);
+    if (!match) {
+      text += part;
+      continue;
+    }
+    flush();
+    // Drop the "#" of the heading's anchor link.
+    heading = plainText(match[3].replace(/<a class="anchor"[^>]*>#<\/a>/, ""));
+    url = match[2] ? `${out}#${match[2]}` : out;
+    text = "";
+  }
+  flush();
+  return entries;
+}
+
 function rewriteHref(href: string): string {
   if (/^(https?:|mailto:|#)/.test(href)) return href;
 
@@ -370,9 +456,20 @@ function renderNav(
         </section>`;
   }).join("\n        ");
 
-  return `${groups}
-        <a class="nav-demo" href="demo.html">Open the demo</a>
-        <a class="nav-cloud" href="${SIMPLYSYNC_CLOUD_URL}">Managed Cloud ↗</a>`;
+  return groups;
+}
+
+// Off-docs destinations and the theme switch, at the foot of the sidebar.
+function renderSidebarFoot(): string {
+  return `<div class="sidebar-foot">
+        <nav class="sidebar-links" aria-label="More">
+          <a href="demo.html">Demo</a>
+          <a href="showcase.html">Showcase</a>
+          <a href="${SIMPLYSYNC_CLOUD_URL}">Cloud ↗</a>
+          <a href="${REPO_URL}">GitHub ↗</a>
+        </nav>
+        ${THEME_TOGGLE}
+      </div>`;
 }
 
 // Compact page navigation above the prose switches between Client API variants.
@@ -403,6 +500,7 @@ function renderTopbar(showMenu: boolean): string {
         <a href="demo.html">Demo</a>
         <a class="topbar-showcase" href="showcase.html">Showcase</a>
         <a href="${SIMPLYSYNC_CLOUD_URL}">Cloud ↗</a>
+        <a class="topbar-github" href="${REPO_URL}">GitHub ↗</a>
       </nav>
       ${THEME_TOGGLE}
     </div>
@@ -419,36 +517,13 @@ function renderFooter(extraClass = ""): string {
           <nav class="footer-links" aria-label="Project resources">
             <a href="showcase.html">Showcase</a>
             <a href="${SIMPLYSYNC_CLOUD_URL}">Cloud ↗</a>
-            <a href="${REPO_BLOB_BASE}/packages/simplysync-protocol">Source</a>
+            <a href="${REPO_URL}">GitHub ↗</a>
             <a href="${REPO_BLOB_BASE}/SECURITY.md">Security</a>
             <a href="llms.txt">llms.txt</a>
           </nav>
         </div>
       </div>
     </footer>`;
-}
-
-// "On this page" — a sticky rail beside the prose on wide screens, hidden
-// below (the left sidebar still covers page-level navigation there). The links
-// carry data-toc so the scroll-spy in SITE_SCRIPT can mark the current section
-// without re-querying the DOM on every scroll.
-function renderToc(toc: TocEntry[]): string {
-  if (toc.length === 0) return "";
-  let section = "";
-  const items = toc
-    .map((entry) => {
-      if (entry.level === 2) section = entry.id;
-      return `<li><a class="toc-link toc-l${entry.level}" data-toc data-section="${section || entry.id}" href="#${entry.id}">${entry.text}</a></li>`;
-    })
-    .join("\n          ");
-  return `<aside class="toc-rail">
-      <nav class="toc" aria-label="On this page">
-        <p class="toc-title">On this page</p>
-        <ul class="toc-list">
-          ${items}
-        </ul>
-      </nav>
-    </aside>`;
 }
 
 const LANDING_DIRECTORY = [
@@ -626,19 +701,27 @@ const SHOWCASE_PRODUCTS = [
       "A private, manual-first money app that keeps recorded transactions useful offline and offers optional end-to-end encrypted sync.",
   },
   {
+    name: "Simply Notes",
+    domain: "notes.simplysync.org",
+    url: SIMPLYNOTES_URL,
+    relationship: "Powered by SimplySync",
+    description:
+      "Private notes for iPhone, iPad and Mac. Every note lives on the device first; sync is optional and end-to-end encrypted. Free, no account. Public beta on TestFlight.",
+  },
+  {
     name: "Goalist",
     domain: "goalist.app",
     url: GOALIST_URL,
     relationship: "From the same maker",
     description:
-      "A goal and task app organized around one primary goal, resistance lists, side quests, offline support, and optional device sync.",
+      "A free, private, local-first goal and task app on the web that turns one meaningful goal into visible daily progress, with optional end-to-end encrypted sync.",
   },
 ] as const;
 
 function showcaseHtml(assetVersion: string): string {
   const pageTitle = `Showcase · ${SITE_TITLE}`;
   const description =
-    "Simply Finance and Goalist: two local-first products from the same maker.";
+    "Simply Finance, Simply Notes and Goalist: three local-first products from the same maker.";
   const canonical = canonicalUrl("showcase.html");
   const products = SHOWCASE_PRODUCTS.map(
     (product) => `<article class="showcase-entry">
@@ -667,7 +750,7 @@ function showcaseHtml(assetVersion: string): string {
   <main id="content" class="showcase-main">
     <header class="showcase-intro">
       <h1>Products</h1>
-      <p>Two local-first products from the same maker. Simply Finance is powered by SimplySync; Goalist is a related goal and task product.</p>
+      <p>Three local-first products from the same maker. Simply Finance and Simply Notes are powered by SimplySync; Goalist is a related goal and task product.</p>
     </header>
     <section class="showcase-list" aria-label="Product showcase">
       ${products}
@@ -764,26 +847,33 @@ function layout(options: {
     assetVersion: options.assetVersion,
   })}
 </head>
-<body>
+<body class="docs-page">
   <a class="skip-link" href="#content">Skip to content</a>
-  ${renderTopbar(true)}
+  <header class="docs-mobilebar">
+    ${APP_ICON_LINK}
+    ${MENU_TOGGLE}
+  </header>
   <div class="shell">
     <aside id="docs-sidebar" class="sidebar" aria-label="Documentation sections">
+      <div class="sidebar-icon">${APP_ICON_LINK}</div>
+      ${SEARCH_BUTTON}
       <nav class="nav">
         ${renderNav(options.activeOut, options.out, options.toc)}
       </nav>
+      ${renderSidebarFoot()}
     </aside>
     <main id="content" class="content">
       <article class="prose">
         ${bodyContent}
         ${renderPageNav(options.activeOut)}
       </article>
+      ${renderFooter()}
     </main>
-    ${renderToc(options.toc)}
-    ${renderFooter()}
   </div>
   <button class="nav-scrim" type="button" aria-label="Close documentation navigation" onclick="window.ssToggleNav(false)"></button>
+  ${SEARCH_DIALOG}
   ${SITE_SCRIPT}
+  ${SEARCH_SCRIPT}
 </body>
 </html>
 `;
@@ -1017,6 +1107,7 @@ async function build(): Promise<void> {
   });
 
   const sources = new Map<string, string>();
+  const search: SearchEntry[] = [];
   let landingQuickstart = "";
 
   await loadDiagrams(join(docsDir, "images"));
@@ -1034,6 +1125,13 @@ async function build(): Promise<void> {
     const rendered = inlineDiagrams(await marked.parse(markdown), page.src);
     const { html: withAnchors, toc } = addHeadingAnchors(rendered);
     const content = rewriteLinks(withAnchors);
+    // Language variants share a title, so name the language in their results.
+    const variant = page.langTabs?.find((tab) => tab.out === page.out);
+    const heading = firstHeading(markdown);
+    const searchTitle = page.navActive && variant && !heading.includes(variant.label)
+      ? `${heading} (${variant.label})`
+      : heading;
+    search.push(...searchEntries(searchTitle, page.out, content));
     if (page.src === "README.md") {
       landingQuickstart = extractLandingQuickstart(markdown);
     }
@@ -1050,6 +1148,9 @@ async function build(): Promise<void> {
     await writeFile(join(distDir, page.out), html, "utf8");
     console.log(`  ${page.src} → dist/${page.out}`);
   }
+
+  await writeFile(join(distDir, "search.json"), JSON.stringify(search), "utf8");
+  console.log(`  ${search.length} sections → dist/search.json`);
 
   if (!landingQuickstart) {
     throw new Error("README.md is missing the landing-page Quickstart command.");
@@ -1073,7 +1174,7 @@ async function build(): Promise<void> {
     tokenCss,
     "utf8",
   );
-  await writeFile(join(distDir, versionedTokenName), tokenCss, "utf8");
+  await writeFile(join(distDir, versionedTokenName), versionCss(tokenCss), "utf8");
   await writeFile(
     join(distDir, "styles.css"),
     docsCss,

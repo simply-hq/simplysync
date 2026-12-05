@@ -148,7 +148,9 @@ changing a type — is covered in [Schema evolution](./schema.md).
 
 On first run the engine mints a new owner (a fresh BIP39 recovery phrase, stored via
 `secureStorage`). On later runs it loads the existing one. Pass
-`externalAppOwner` to supply an owner you derived yourself instead.
+`externalAppOwner` to supply an owner you derived yourself instead. If the
+stored credential can't be trusted, boot refuses instead of minting: see
+[When boot refuses the recovery key](#when-boot-refuses-the-recovery-key).
 
 ### Platform drivers
 
@@ -399,6 +401,67 @@ Surface `owner.recoveryKey` so the user can save it. It is the
 unrecoverable by design. Never store it in app state or plain SQLite; the engine
 keeps it in the platform secret store.
 
+### When boot refuses the recovery key
+
+> **Behaviour change.** Every engine now refuses in these cases; the
+> [Swift](./guide.swift.md#when-boot-refuses-the-recovery-key) and
+> [Kotlin](./guide.kotlin.md#when-boot-refuses-the-recovery-key) guides cover
+> how each one reports it.
+
+Boot refuses, rather than minting a new owner over this device's data, when
+the saved credential can't be trusted. Nothing is written to secure storage
+and no relay is contacted. `engine.ready` rejects with a `SyncInitError`, and
+`useSyncError()` / `engine.getError()` returns `{ type: "InitError", kind }`:
+
+| `kind` | What happened | Offer |
+| --- | --- | --- |
+| `invalidStoredCredential` | The saved key is corrupted or truncated | Enter the phrase, or start a new key and keep the data |
+| `missingStoredCredential` | The saved key is gone but the data is here (keychain not restored with a device backup, a renamed storage key) | Same |
+| `credentialOwnerMismatch` | The saved key belongs to a different owner than the data | Same |
+| `invalidExternalCredential` | Your `externalAppOwner` doesn't parse | Fix what your app supplies |
+
+```ts
+import { SyncInitError } from "@simplysync/engine";
+
+try {
+  await engine.ready;
+} catch (error) {
+  if (!(error instanceof SyncInitError)) throw error;
+  showRecoveryScreen(error.message); // never shows the credential
+}
+
+// "Enter your recovery phrase": the phrase this data belongs to is adopted
+// without wiping anything or contacting a relay. Another owner's phrase is an
+// ordinary restore (relay check, then wipe and pull).
+await engine.restoreAppOwner(phrase);
+
+// "Start a new key and keep this data": the rows move to a new owner and are
+// re-uploaded under it. The old owner can't be closed (its key is gone).
+const { owner } = await engine.rekeyAppOwner();
+showRecoveryPhrase(owner.recoveryKey);
+```
+
+UX for the recovery screen:
+
+- Say what happened in plain words and that nothing was deleted. Put the
+  phrase field first; most users who see this still have their phrase.
+- Label the second action by its outcome ("Start a new key and keep my data")
+  and confirm it: the owner's other devices stay on the old key, and edits
+  made here no longer reach them.
+- While the screen is up, local rows still read (`useQuery`, `loadQuery`), so
+  you can show the data, or let the user copy what they need. Writes, export
+  and sync are refused until one of the actions succeeds.
+- `resetAppOwner({ force: true })` (empty database, new owner) and
+  `importDatabase(file, { recoveryKey })` also work from here, for "start over"
+  and "I have a backup file".
+
+Under `externalAppOwner` the app owns the credential, so only the app can fix a
+refusal: supply the owner the data belongs to, or, after a
+`credentialOwnerMismatch`, call `rekeyAppOwner()` to move the data to the owner
+you now supply. The TodoList web demo (`apps/todolist/web/recovery.ts`) does
+that. The full rules are in
+[Identity at boot](./sync.md#identity-at-boot).
+
 ### Restore on a new device
 
 Boot with the saved key or phrase and sync from scratch:
@@ -510,8 +573,10 @@ adopts the backup's identity and **replaces** all local data; the file itself
 proves ownership, so no relay is consulted. An import that fails leaves the local
 data and the stored recovery credential as they were. The credential lives in
 secure storage, outside the SQLite transaction, so a crash in the middle of the
-replacement can still leave the next launch on the backup's owner over the
-previous data; running the import again completes it.
+replacement can still leave the next launch on the backup's owner with an empty
+database (the replacement the user confirmed is finished, not the previous rows
+kept under the wrong owner); running the import again completes it. Under
+`externalAppOwner` only a backup of the supplied owner imports.
 
 The export reads every table and the sync cursors in one SQLite read
 transaction, so it describes a single committed version even while sync runs;

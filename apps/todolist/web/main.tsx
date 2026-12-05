@@ -31,6 +31,7 @@ import {
 import { DB_NAME, schema, type TodoSchema } from "./schema";
 import { httpTransport, loadRelayUrl, saveRelayUrl } from "./relay";
 import { readOutboxDiagnostics } from "./internals";
+import { bootRefusal, keepTodosUnderSuppliedOwner } from "./recovery";
 import { createTodoListQuery, type TodoRow } from "./todo-query";
 
 type Engine = SyncEngine<TodoSchema>;
@@ -605,6 +606,78 @@ function RecoverySetup({
   );
 }
 
+// Shown instead of the demo when the saved recovery key can't be used: it is
+// unreadable, or it names a different owner than a device's todos. Nothing is
+// deleted here; both ways out keep the local todos.
+function CredentialRecovery({
+  message,
+  ownerStore,
+  keepTodos,
+}: {
+  message: string;
+  ownerStore: BrowserOwnerStore;
+  keepTodos: () => Promise<void>;
+}) {
+  const [credential, setCredential] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function run(action: () => Promise<void>) {
+    setBusy(true);
+    setError(null);
+    try {
+      await action();
+      await reloadApp();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <main className="pg-onboarding">
+      <p className="pg-onboarding-kicker">Recovery key needed</p>
+      <h1>This browser can't use its saved recovery key</h1>
+      <p className="pg-onboarding-copy">{message}</p>
+      <textarea
+        aria-label="Recovery key or phrase for these todos"
+        placeholder="paste your recovery phrase"
+        value={credential}
+        onChange={(event) => setCredential(event.target.value)}
+        rows={3}
+      />
+      <div className="pg-actions">
+        <button
+          disabled={busy || !credential.trim()}
+          onClick={() =>
+            void run(async () => {
+              await ownerStore.setRecoveryKey(credential.trim());
+            })
+          }
+        >
+          Use this recovery key
+        </button>
+        <button
+          className="pg-ghost"
+          disabled={busy}
+          onClick={() => {
+            if (
+              confirm(
+                "Start a new recovery key and keep these todos? Other devices on the old key won't see changes made here.",
+              )
+            ) {
+              void run(keepTodos);
+            }
+          }}
+        >
+          Start a new key and keep these todos
+        </button>
+      </div>
+      {error ? <p className="pg-error" role="alert">{error}</p> : null}
+    </main>
+  );
+}
+
 function App({
   engines,
   owner,
@@ -675,16 +748,50 @@ function App({
   );
 }
 
+// The browser driver holds an exclusive Web Lock per database
+// ("simplysync:<name>"), so a second tab of the demo can't open Alice or Bob.
+// Say so, then reload by itself once the other tab lets go.
+async function waitForOtherTab(root: HTMLElement): Promise<boolean> {
+  const locks = navigator.locks;
+  if (!locks?.query) return false;
+  const names = DEVICES.map((device) => `simplysync:${device.name}`);
+  const { held = [] } = await locks.query();
+  if (!held.some((lock) => lock.name && names.includes(lock.name))) return false;
+
+  createRoot(root).render(
+    <StrictMode>
+      <main className="pg-onboarding">
+        <p className="pg-onboarding-kicker">Already open</p>
+        <h1>The demo is open in another tab</h1>
+        <p className="pg-onboarding-copy">
+          Alice's and Bob's databases can only be open in one tab at a time.
+          Close the other tab and this one picks up where it left off.
+        </p>
+      </main>
+    </StrictMode>,
+  );
+  await Promise.all(names.map((name) => locks.request(name, async () => undefined)));
+  location.reload();
+  return true;
+}
+
 async function bootstrap(): Promise<void> {
+  const app = document.getElementById("app");
+  if (app && (await waitForOtherTab(app))) return;
+
   const secureStorage = createEncryptedSecureStorage({
     databaseName: DB_NAME,
   });
   const ownerStore = createBrowserOwnerStore(secureStorage, {
     key: `${DB_NAME}:recoveryKey`,
   });
-  const owner = await deriveBrowserAppOwner(
-    await ownerStore.loadOrCreateRecoveryKey(),
-  );
+  // The owner store refuses an unreadable saved key rather than replacing it.
+  let owner: AppOwner | null = null;
+  try {
+    owner = await deriveBrowserAppOwner(await ownerStore.loadOrCreateRecoveryKey());
+  } catch {
+    owner = null;
+  }
   const relayUrl = loadRelayUrl();
   const snapshots = createIndexedDbSnapshotStore({
     databaseName: DB_NAME,
@@ -694,36 +801,64 @@ async function bootstrap(): Promise<void> {
     locateFile: () => "sql-wasm.wasm",
   });
 
-  const make = (name: string): Engine =>
+  const make = (name: string, supplied: AppOwner): Engine =>
     createSync({ createSqliteDriver, secureStorage, reloadApp })(
       schema,
       {
         name,
-        externalAppOwner: owner,
+        externalAppOwner: supplied,
         transports: [],
         syncIntervalMs: 600_000,
       },
     );
-  const engines: Engine[] = DEVICES.map((device) => make(device.name));
-  const todos = createTodoListQuery(engines[0]);
+  const makeAll = (supplied: AppOwner): Engine[] =>
+    DEVICES.map((device) => make(device.name, supplied));
 
   window.addEventListener("pagehide", () => void persistNow());
 
   const root = document.getElementById("app");
-  if (root) {
+  if (!root) return;
+
+  // The engine refuses a key that names a different owner than a device's
+  // todos (docs/local-first/guide.md, "When boot refuses the recovery key").
+  const engines = owner ? makeAll(owner) : [];
+  const refusal = owner ? await bootRefusal(engines) : null;
+  if (!owner || refusal) {
     createRoot(root).render(
       <StrictMode>
-        <App
-          engines={engines}
-          owner={owner}
-          todosQuery={todos}
-          initialRelayUrl={relayUrl}
+        <CredentialRecovery
+          message={
+            refusal?.message ??
+            "The saved recovery key can't be read. Nothing was changed."
+          }
           ownerStore={ownerStore}
-          snapshots={snapshots}
+          keepTodos={async () => {
+            if (owner) return keepTodosUnderSuppliedOwner(engines);
+            // Unreadable: mint a key, then move each device's todos to it.
+            await ownerStore.rotateRecoveryKey();
+            const minted = await deriveBrowserAppOwner(
+              await ownerStore.loadOrCreateRecoveryKey(),
+            );
+            await keepTodosUnderSuppliedOwner(makeAll(minted));
+          }}
         />
       </StrictMode>,
     );
+    return;
   }
+  const todos = createTodoListQuery(engines[0]);
+  createRoot(root).render(
+    <StrictMode>
+      <App
+        engines={engines}
+        owner={owner}
+        todosQuery={todos}
+        initialRelayUrl={relayUrl}
+        ownerStore={ownerStore}
+        snapshots={snapshots}
+      />
+    </StrictMode>,
+  );
 }
 
 void bootstrap();

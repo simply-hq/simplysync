@@ -526,7 +526,7 @@ describe("relay history (store, resets that keep the rows)", () => {
     expect(store.hasRelayHistory()).toBe(true);
     // It travels with the rows, as `cursor:` does.
     const imported = makeStore();
-    imported.importSnapshot(store.exportSnapshot("key"));
+    imported.importSnapshot(store.exportSnapshot("key"), "owner");
     expect(imported.hasRelayHistory()).toBe(true);
     store.wipeLocalData();
     expect(store.hasRelayHistory()).toBe(false);

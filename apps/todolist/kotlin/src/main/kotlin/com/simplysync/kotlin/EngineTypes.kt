@@ -53,7 +53,11 @@ data class OwnerCloseResult(val url: String, val outcome: Outcome, val message: 
 data class RekeyResult(
     /** The new owner. Its `recoveryKey` is now the only credential. */
     val owner: AppOwner,
-    val previousOwnerId: String,
+    /**
+     * The owner the rows belonged to. Null only when boot was refused on a
+     * database written before owner markers existed, so that owner is unknown.
+     */
+    val previousOwnerId: String?,
     /** One entry per configured relay; empty when `closeOldOwner` is false. */
     val closed: List<OwnerCloseResult>,
 )
@@ -158,4 +162,27 @@ class SyncEngineDeps(
  * one decided the refusal — `410` means the owner was closed on purpose
  * (retired by a re-key), so the app should ask for the new recovery phrase.
  */
-class EngineException(message: String, val status: Int? = null) : Exception(message)
+open class EngineException(message: String, val status: Int? = null) : Exception(message)
+
+/**
+ * Why boot refused to adopt a recovery credential (docs/local-first/sync.md,
+ * "Identity at boot"). [value] is the cross-engine `kind` string, verbatim.
+ */
+enum class InitErrorKind(val value: String) {
+    /** The stored recovery credential does not parse. */
+    INVALID_STORED_CREDENTIAL("invalidStoredCredential"),
+    /** No stored credential, but the database already belongs to an owner. */
+    MISSING_STORED_CREDENTIAL("missingStoredCredential"),
+    /** The credential is valid but names a different owner than the database's rows. */
+    CREDENTIAL_OWNER_MISMATCH("credentialOwnerMismatch"),
+    /** `externalAppOwner` does not parse. */
+    INVALID_EXTERNAL_CREDENTIAL("invalidExternalCredential"),
+}
+
+/**
+ * Boot refused the credential — the `SyncInitError` analog. Nothing was
+ * written to secure storage and no relay was contacted; the message names the
+ * condition and the way out, never the credential. [SyncEngine.ready] throws
+ * it and [SyncEngine.refusal] holds it until a recovery call adopts an owner.
+ */
+class SyncInitException(val kind: InitErrorKind, message: String) : EngineException(message)

@@ -820,7 +820,12 @@ describe("relay pull/apply — Plan 004 (schema projection on remote apply)", ()
       createSqliteDriver: () => memoryDriver(db).driver,
       secureStorage: memoryStorage(),
       fetch: relay.fetch,
-    })(schema, { name: "bounded-deferred-replay", syncIntervalMs: 3_600_000 });
+    })(schema, {
+      name: "bounded-deferred-replay",
+      // The same owner as the first boot: the database now belongs to it.
+      externalAppOwner: { id: "", mnemonic: MNEMONIC, writeKey: "" },
+      syncIntervalMs: 3_600_000,
+    });
     await rebooted.ready;
     expect(db.prepare(`select count(*) as c from _sync_deferred`).get()).toEqual({ c: 300 });
 

@@ -92,6 +92,117 @@ operators) observe without any code change on their side.
 
 ### Changed
 
+- **Behaviour change (TypeScript engine) — handle this before upgrading:**
+  boot no longer mints a new owner over a recovery credential it cannot
+  trust. `engine.ready` now rejects with a `SyncInitError` (exported from
+  `@simplysync/engine`), and `getError()` / `useSyncError()` returns
+  `{ type: "InitError", kind }`, when:
+  - `invalidStoredCredential`: the stored credential does not parse
+    (previously: a new owner was minted and the stored value overwritten);
+  - `missingStoredCredential`: no stored credential, but the database already
+    holds an owner's rows (previously: a new owner adopted them);
+  - `credentialOwnerMismatch`: a valid stored or `externalAppOwner`
+    credential names a different owner than the database's rows;
+  - `invalidExternalCredential`: `externalAppOwner` does not parse
+    (previously: fell through to the stored credential).
+
+  Nothing is written to secure storage and no relay is contacted. Catch the
+  error and offer `restoreAppOwner(phrase)` (the data's own phrase keeps every
+  row, no relay check) or `rekeyAppOwner()` (a new key that keeps the data);
+  `resetAppOwner({ force: true })` and `importDatabase` also work. Local reads
+  keep working while refused; writes, export, purge and sync refuse. See
+  [Client API → When boot refuses the recovery key](docs/local-first/guide.md#when-boot-refuses-the-recovery-key)
+  and the normative rules in
+  [Identity at boot](docs/local-first/sync.md#identity-at-boot). Healthy
+  installs see no change beyond a new device-local `_sync_meta` key,
+  `owner:id`, written on the first boot after upgrading (plus
+  `owner:replacing` / `owner:rekeying` during an owner switch); none of them
+  travel in snapshots. Related changes: a restore, reset or import
+  interrupted after its credential write now boots into an emptied database
+  instead of the new owner over the previous rows; under `externalAppOwner`,
+  `importDatabase` accepts only a backup of the supplied owner; `restoreAppOwner`
+  and `resetAppOwner` wait for boot to finish; `RekeyResult.previousOwnerId`
+  is `string | null`. Swift and Kotlin followed (next entries).
+- **Behaviour change (Swift engine) — handle this before upgrading:** boot
+  follows the same [Identity at boot](docs/local-first/sync.md#identity-at-boot)
+  rules. Where it used to mint a new owner over an unreadable stored
+  credential, adopt a database's rows under whatever valid credential it
+  found, or mint over an invalid `externalAppOwner`, it now refuses: nothing
+  is written to the Keychain and no relay is contacted. `ready` still
+  resolves (it cannot throw); check `engine.refusal` (`@Published`) or
+  `engine.getRefusal()` after it. The refusal is one of four new `EngineError`
+  cases, `.invalidStoredCredential`, `.missingStoredCredential`,
+  `.credentialOwnerMismatch` and `.invalidExternalCredential`, whose `kind`
+  is the cross-engine name; `lastError` carries the same message. Offer
+  `restoreAppOwner(phrase)` (the data's own phrase keeps every row, no relay
+  check) or `rekeyAppOwner()` (a new key that keeps the data);
+  `resetAppOwner(force: true)` and `importDatabase` also work. Local reads
+  keep working while refused; writes return `.failure`, `exportDatabase`
+  throws the refusal, `purgeDeleted` returns `0`, and `sync()` and polling
+  contact no relay. See
+  [Client API (Swift) → When boot refuses the recovery key](docs/local-first/guide.swift.md#when-boot-refuses-the-recovery-key);
+  the TodoList SwiftUI demo shows the recovery screen. Also:
+  - Healthy installs gain the device-local `_sync_meta` key `owner:id` on the
+    first boot after upgrading (plus `owner:replacing` / `owner:rekeying`
+    during an owner switch); none of them travel in snapshots. A credential
+    stored in a non-canonical spelling is rewritten canonically after boot
+    adopts it.
+  - A restore, reset or import interrupted after its credential write now
+    boots into an emptied database instead of the new owner over the
+    previous rows.
+  - Every credential write is read back. Restore and reset throw the new
+    `EngineError.credentialNotSaved` when it does not stick (they used to
+    wipe and continue), a re-key throws `.rekeyRefused` and keeps the current
+    owner, and a first-run boot fails instead of running an owner it could
+    not save.
+  - A Keychain that can't be read (locked between a reboot and the first
+    unlock, when iOS still launches apps in the background) is neither a
+    missing key nor a first run: boot fails with the new
+    `EngineError.secureStorageUnavailable` (no `kind`, nothing written,
+    published as `bootFailure` / `getBootFailure()`), and the new
+    `retryBoot()` runs boot again in place once the device is unlocked.
+    `SecureStorage` gains `canReadItem(_:)` with a default of `true`, so
+    custom stores keep compiling; `KeychainStorage` answers `false` for any
+    status but found / not found. Restore, reset, re-key and import throw the
+    same error, before writing anything, while the store is unreadable.
+  - `restoreAppOwner` and `resetAppOwner` wait for boot to finish.
+  - Relay history now includes `epoch:` keys, as in TypeScript (tombstone
+    purge stays refused on a database that has only those).
+  - Source-breaking: `RekeyResult.previousOwnerId` is `String?`; the new
+    `EngineError` cases (also `.ownerSuppliedByApp`, thrown by restore and
+    reset while refused under `externalAppOwner`) break an exhaustive
+    `switch` over `EngineError` without a `default`.
+- **Behaviour change (Kotlin engine) — handle this before upgrading:** boot
+  applies the same [Identity at boot](docs/local-first/sync.md#identity-at-boot)
+  rules. It no longer mints a new owner over a stored credential that does not
+  parse, over a missing credential when the database already holds an owner's
+  rows or relay history (Android Auto Backup restoring the database but not
+  the Keystore is the common case), or keeps rows under a credential of
+  another owner. `ready()` now throws `SyncInitException` (an
+  `EngineException` with `kind: InitErrorKind`; `kind.value` is
+  `invalidStoredCredential`, `missingStoredCredential`,
+  `credentialOwnerMismatch` or `invalidExternalCredential`), and the new
+  `engine.refusal` flow holds it. Nothing is written to secure storage
+  (including the profile marker) and no relay is contacted; local reads keep
+  working, writes return `MutationResult.Failure`, `exportDatabase` throws,
+  purge and sync do nothing. Offer `restoreAppOwner(phrase)` (the data's own
+  phrase keeps every row, no relay check) or `rekeyAppOwner()` (a new key that
+  keeps the data); `resetAppOwner(force = true)` and `importDatabase` also
+  work. Each finishes the skipped boot in place, clears `refusal`, and
+  `ready()` then returns normally. See
+  [Client API (Kotlin) → When boot refuses the recovery key](docs/local-first/guide.kotlin.md#when-boot-refuses-the-recovery-key).
+  Healthy installs, including legacy `EVOLU_LEGACY_V1` ones, keep booting:
+  the first boot writes the device-local `owner:id`, and a phrase is checked
+  under both mnemonic profiles, so a lost or stale profile marker is repaired
+  rather than refused. Source-incompatible: `RekeyResult.previousOwnerId` is
+  `String?`. Related changes: a restore, reset or import interrupted after its
+  credential write boots into an emptied database instead of the new owner
+  over the previous rows; `restoreAppOwner` and `resetAppOwner` wait for boot;
+  `EngineException` is now `open`. A `SecureStorage.getItem` that throws stays
+  a plain boot failure (no `kind`, nothing written, `ready()` returns with no
+  owner); adapters must throw, not return `null`, when the store is locked
+  (Android Direct Boot) or unavailable, and the new `engine.retryBoot()` re-runs
+  boot in place once it is usable.
 - **Behaviour change:** every engine boot mints a fresh random device id
   instead of reusing one from secure storage. A persisted id was copied by
   device backups and phone migrations, so two clones could mint the same HLC
@@ -130,13 +241,21 @@ operators) observe without any code change on their side.
 
 ### Fixed
 
+- Swift engine: an `externalAppOwner` credential that does not parse no longer
+  falls through to the mint path, which overwrote a valid credential in the
+  Keychain and adopted a new owner over the local rows. Boot refuses it with
+  `EngineError.invalidExternalCredential` and writes nothing.
+- Kotlin engine: an invalid `externalAppOwner` credential no longer falls
+  through to the stored credential and mints a new owner over it,
+  overwriting that credential in secure storage.
 - A `rekeyAppOwner()` whose new-credential write fails no longer loses unsent
   edits. The old owner stays current, as before, but a push already in flight
   when the delivery state was reset could still record itself on the reset
   outbox. That record made the backfill treat the relay as seeded, so edits the
   reset had dropped from the outbox never reached it, while sync reported
-  `Synced`. TypeScript and Kotlin engines. Swift is not affected: its
-  credential write cannot fail.
+  `Synced`. TypeScript and Kotlin engines. Swift is not affected: it now reads
+  the write back, and on a failure bumps its owner generation, which drops
+  such a record.
 - Tombstone purge (`purgeDeleted`, and `purgeRows` in TypeScript) stays
   refused after `rekeyAppOwner()` in a database that has synced. The re-key
   cleared every per-relay key the guard reads, so with no relay configured

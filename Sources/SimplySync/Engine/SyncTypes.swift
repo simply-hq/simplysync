@@ -80,7 +80,9 @@ public struct OwnerCloseResult: Equatable {
 public struct RekeyResult: Equatable {
     /// The new owner. Its `recoveryKey` is now the only credential.
     public let owner: AppOwner
-    public let previousOwnerId: String
+    /// The owner the rows belonged to. Nil only when boot was refused on a
+    /// database written before owner markers existed, so that owner is unknown.
+    public let previousOwnerId: String?
     /// One entry per configured relay; empty when `closeOldOwner` is false.
     public let closed: [OwnerCloseResult]
 }

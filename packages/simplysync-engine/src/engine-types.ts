@@ -234,7 +234,11 @@ export interface OwnerCloseResult {
 export interface RekeyResult {
   /** The new owner. Its `recoveryKey` is now the only credential. */
   readonly owner: AppOwner;
-  readonly previousOwnerId: string;
+  /**
+   * The owner the rows belonged to. `null` only when boot was refused on a
+   * database written before owner markers existed, so that owner is unknown.
+   */
+  readonly previousOwnerId: string | null;
   /** One entry per configured relay; empty when `closeOldOwner` is false. */
   readonly closed: readonly OwnerCloseResult[];
 }
@@ -445,6 +449,39 @@ export interface SyncLogEntry {
 export interface SyncError {
   readonly type: string;
   readonly message: string;
+  /** Set on an `InitError` when boot refused the credential; see {@link InitErrorKind}. */
+  readonly kind?: InitErrorKind;
+}
+
+/**
+ * Why boot refused to adopt a credential (docs/local-first/sync.md, "Identity
+ * at boot"). Nothing was written to secure storage and no relay was contacted.
+ * - `invalidStoredCredential`: the stored recovery credential does not parse.
+ * - `missingStoredCredential`: no stored credential, but the database already
+ *   belongs to an owner.
+ * - `credentialOwnerMismatch`: the credential is valid but names a different
+ *   owner than the database's rows.
+ * - `invalidExternalCredential`: `externalAppOwner` does not parse.
+ */
+export type InitErrorKind =
+  | "invalidStoredCredential"
+  | "missingStoredCredential"
+  | "credentialOwnerMismatch"
+  | "invalidExternalCredential";
+
+/**
+ * What `engine.ready` rejects with when boot refuses a credential. The same
+ * `kind` is on `getError()` (`type: "InitError"`). The message never contains
+ * the credential.
+ */
+export class SyncInitError extends Error {
+  readonly type = "InitError" as const;
+  readonly kind: InitErrorKind;
+  constructor(kind: InitErrorKind, message: string) {
+    super(message);
+    this.name = "SyncInitError";
+    this.kind = kind;
+  }
 }
 
 export interface SyncEngine<S extends SchemaDefinition> {
@@ -521,6 +558,7 @@ export interface SyncEngine<S extends SchemaDefinition> {
   purgeRows(
     rows: ReadonlyArray<{ table: keyof S & string; id: Id }>,
   ): { purged: number };
+  /** The current owner; resolves `null` while boot is refused ({@link SyncInitError}). */
   readonly appOwner: Promise<AppOwner | null>;
   /**
    * Restore an owner from a native `sf1_` recovery key or BIP39 phrase. By
@@ -528,6 +566,10 @@ export interface SyncEngine<S extends SchemaDefinition> {
    * has data (so a wrong credential or unreachable relay can't destroy the
    * current data). Pass
    * `{ force: true }` to switch to an empty/new owner intentionally.
+   *
+   * While boot is refused, the phrase of the owner the database belongs to is
+   * adopted without wiping or contacting a relay; any other phrase is restored
+   * as above. Throws under `externalAppOwner` while refused.
    */
   restoreAppOwner(
     recoveryKey: string,
@@ -544,6 +586,9 @@ export interface SyncEngine<S extends SchemaDefinition> {
    * relay configured) so the app can offer the right next step — wait for sync,
    * or take an {@link SyncEngine.exportDatabase} backup first. Pass
    * `{ force: true }` once the user has confirmed.
+   *
+   * While boot is refused it needs `force` (no relay can be asked about data
+   * without an identity), and throws under `externalAppOwner`.
    */
   resetAppOwner(options?: { force?: boolean }): Promise<void>;
   /**
@@ -570,6 +615,14 @@ export interface SyncEngine<S extends SchemaDefinition> {
    * Refuses, changing nothing, when `externalAppOwner` supplies the identity,
    * when the new credential is the current one, or when an earlier re-key's
    * close is still pending.
+   *
+   * While boot is refused this is "start a new owner and keep this device's
+   * data": the rows move to the new owner as above, but the old credential is
+   * gone, so nothing is closed (`closed` is `[]`) whatever `closeOldOwner`
+   * says. The credential of the owner the data belongs to is refused (restore
+   * it instead). Under `externalAppOwner`, and only after a
+   * `credentialOwnerMismatch` refusal, it moves the rows to the owner the app
+   * supplies.
    */
   rekeyAppOwner(options?: {
     recoveryKey?: string;
@@ -593,6 +646,9 @@ export interface SyncEngine<S extends SchemaDefinition> {
    * `{ passphrase }` for the optional mode where a separate passphrase protects
    * the file instead — a second, independent secret that survives loss of the
    * recovery credential.
+   *
+   * Rejects with the {@link SyncInitError} while boot is refused: a snapshot
+   * carries the owner's credential, and there is none.
    */
   exportDatabase(options?: {
     passphrase?: string;
@@ -606,6 +662,9 @@ export interface SyncEngine<S extends SchemaDefinition> {
    * For a recovery-keyed file, pass `{ recoveryKey }` (defaults to the current
    * device's key/phrase if it matches). The legacy `{ recoveryPhrase }` alias is
    * also accepted. For a passphrase-keyed file, pass `{ passphrase }`.
+   *
+   * Works while boot is refused (pass the file's secret explicitly). Under
+   * `externalAppOwner` only a backup of the supplied owner imports.
    */
   importDatabase(
     envelope: EncryptedEnvelopeV1 | string,
@@ -640,8 +699,8 @@ export interface SyncEngine<S extends SchemaDefinition> {
   getRelayStatuses(): Promise<RelayStatus[]>;
   setTransports(transports: readonly Transport[]): void;
   /**
-   * Run a sync pass now, whatever `autoSync` says. After {@link close} it
-   * resolves without contacting any relay.
+   * Run a sync pass now, whatever `autoSync` says. After {@link close}, or
+   * while boot is refused, it resolves without contacting any relay.
    */
   sync(): Promise<void>;
   /**
@@ -652,5 +711,11 @@ export interface SyncEngine<S extends SchemaDefinition> {
    */
   close(): void;
   reloadApp(): void;
+  /**
+   * Settles when boot finishes. Rejects on an `InitError`; a refused
+   * credential rejects with a {@link SyncInitError} whose `kind` says why, and
+   * the engine then stays usable for reading local rows and for the recovery
+   * calls (docs/local-first/sync.md, "Identity at boot").
+   */
   readonly ready: Promise<void>;
 }

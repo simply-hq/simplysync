@@ -4,6 +4,7 @@ import type {
   SqliteDriver,
   SyncEngineConfig,
   SyncError,
+  SyncInitError,
   SyncState,
   Transport,
 } from "../engine-types.js";
@@ -38,6 +39,11 @@ export interface EngineState {
   transports: Transport[];
   syncing: boolean;
   schemaReady: boolean;
+  /**
+   * Set when boot refused the credential: local rows stay readable, writes
+   * and sync are refused until a recovery call adopts an owner.
+   */
+  refusal: SyncInitError | null;
 
   error: SyncError | null;
   syncState: SyncState;
@@ -79,6 +85,7 @@ export function createEngineState(config: SyncEngineConfig): EngineState {
     transports: [...(config.transports ?? [])],
     syncing: false,
     schemaReady: false,
+    refusal: null,
     error: null,
     syncState: { type: "SyncStateInitial" },
     errorListeners,

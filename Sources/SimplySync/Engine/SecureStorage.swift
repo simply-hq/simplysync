@@ -8,6 +8,20 @@ public protocol SecureStorage: AnyObject {
     func getItem(_ key: String) -> String?
     func setItem(_ key: String, _ value: String)
     func removeItem(_ key: String)
+    /// Whether a `getItem(key)` answer can be trusted right now: `true` when
+    /// the store can say what it holds under `key`, including "nothing";
+    /// `false` when it cannot be read at all (a Keychain still locked before
+    /// the first unlock after a reboot, an unavailable keystore). The engine
+    /// asks before it treats a nil read as "no credential", because no
+    /// credential means "refuse" or "first run" at boot
+    /// (docs/local-first/sync.md, "Identity at boot"); an unreadable store
+    /// fails boot instead, and `SyncEngine.retryBoot()` tries again. Defaults
+    /// to `true`, so a store that never becomes unreadable need not implement it.
+    func canReadItem(_ key: String) -> Bool
+}
+
+extension SecureStorage {
+    public func canReadItem(_ key: String) -> Bool { true }
 }
 
 /// Keychain-backed secure storage (the default for the iOS/macOS app). Items are
@@ -24,13 +38,27 @@ public final class KeychainStorage: SecureStorage {
     }
 
     public func getItem(_ key: String) -> String? {
+        let (status, data) = copy(key)
+        guard status == errSecSuccess, let data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    /// Only "found" and "not found" are answers. Anything else — above all
+    /// `errSecInteractionNotAllowed` between a reboot and the first unlock,
+    /// when iOS still launches apps for prewarming, background fetch, pushes
+    /// and widgets — means the item cannot be read right now.
+    public func canReadItem(_ key: String) -> Bool {
+        let status = copy(key).status
+        return status == errSecSuccess || status == errSecItemNotFound
+    }
+
+    private func copy(_ key: String) -> (status: OSStatus, data: Data?) {
         var q = query(key)
         q[kSecReturnData as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+        let status = SecItemCopyMatching(q as CFDictionary, &item)
+        return (status, item as? Data)
     }
 
     public func setItem(_ key: String, _ value: String) {
