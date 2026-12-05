@@ -61,7 +61,6 @@ a:active {
 :focus-visible {
   outline: 2px solid var(--color-focus);
   outline-offset: 3px;
-  border-radius: var(--radius-sm);
 }
 
 ::selection {
@@ -79,7 +78,7 @@ a:active {
   display: inline-flex;
   align-items: center;
   border: 1px solid var(--color-rule-2);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-full);
   background: var(--color-paper);
   color: var(--color-ink);
   font-size: var(--text-sm);
@@ -151,7 +150,7 @@ a:active {
   padding-inline: var(--space-xs);
   display: inline-flex;
   align-items: center;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-full);
   color: var(--color-ink-2);
   font-size: var(--text-sm);
   font-weight: 600;
@@ -172,7 +171,7 @@ a:active {
   height: var(--control-h);
   padding: 0;
   border: 0;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-full);
   background: transparent;
   color: var(--color-ink-2);
   cursor: pointer;
@@ -266,11 +265,11 @@ a:active {
   font-weight: 650;
   line-height: 1;
   white-space: nowrap;
+  border-radius: var(--radius-full);
 }
 
 .landing-primary {
   padding-inline: var(--space-sm);
-  border-radius: var(--radius);
   background: var(--color-accent);
   color: var(--color-accent-ink);
   text-decoration: none;
@@ -326,7 +325,8 @@ a:active {
 
 .flow-relay {
   padding: var(--space-sm);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-standard);
+  corner-shape: squircle;
   background: var(--color-accent-soft);
 }
 
@@ -533,7 +533,8 @@ a:active {
   display: block;
   width: 3.5rem;
   height: 3.5rem;
-  border-radius: 23%;
+  border-radius: var(--radius-app-icon);
+  corner-shape: squircle;
 }
 
 .apps-name h2 { font-size: var(--text-xl); }
@@ -634,7 +635,8 @@ html:has(.docs-page) { scroll-padding-top: var(--space-xl); }
 
 .app-icon-link {
   display: inline-flex;
-  border-radius: 22.5%;
+  border-radius: var(--radius-app-icon);
+  corner-shape: squircle;
   text-decoration: none;
 }
 
@@ -683,7 +685,7 @@ body.nav-open .sidebar {
   align-items: center;
   gap: var(--space-2xs);
   border: 1px solid var(--docs-hair);
-  border-radius: var(--radius-pill);
+  border-radius: var(--radius-full);
   background: transparent;
   color: var(--docs-muted);
   font: inherit;
@@ -911,7 +913,7 @@ body.nav-open .nav-scrim {
 code {
   padding: 0.12em 0.32em;
   border: 0;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-full);
   background: color-mix(in srgb, var(--color-ink) 6%, transparent);
   color: var(--color-ink);
   font-family: var(--font-mono);
@@ -922,7 +924,8 @@ pre {
   margin: var(--space-md) 0;
   padding: var(--space-sm) 0;
   overflow-x: auto;
-  border-radius: var(--radius-lg);
+  border-radius: var(--radius-standard);
+  corner-shape: squircle;
   background: var(--code-bg);
   color: var(--code-ink);
   box-shadow: none;
@@ -1149,7 +1152,8 @@ blockquote {
   padding: 0;
   overflow: hidden;
   border: 0;
-  border-radius: 1.125rem;
+  border-radius: var(--radius-large);
+  corner-shape: squircle;
   background: var(--color-surface);
   color: var(--color-ink);
   box-shadow:
@@ -1217,7 +1221,8 @@ blockquote {
 .search-hit {
   padding: var(--space-2xs) var(--space-xs);
   display: block;
-  border-radius: var(--radius-lg);
+  border-radius: var(--radius-control);
+  corner-shape: squircle;
   color: var(--color-ink);
   text-decoration: none;
 }
@@ -1242,7 +1247,7 @@ blockquote {
 }
 
 .search-dialog mark {
-  border-radius: 2px;
+  border-radius: var(--radius-full);
   background: color-mix(in srgb, var(--color-accent) 18%, transparent);
   color: var(--color-ink);
 }

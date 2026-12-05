@@ -75,10 +75,12 @@
   --dur-short: 200ms;
   --dur-long: 300ms;
 
-  --radius-sm: 4px;
-  --radius: 8px;
-  --radius-lg: 12px;
-  --radius-pill: 999px;
+  /* Match Simply Finance's iOS Theme.Radius and Capsule controls. */
+  --radius-standard: 16px;
+  --radius-large: 28px;
+  --radius-control: 22px;
+  --radius-full: 999px;
+  --radius-app-icon: 22.5%;
 
   --shadow-sticky: 0 1px 0 color-mix(in srgb, var(--color-ink) 8%, transparent);
   --shadow-drawer: 14px 0 38px color-mix(in srgb, var(--color-scrim) 20%, transparent);
@@ -143,7 +145,8 @@
   flex: 0 0 auto;
   width: 3rem;
   height: 3rem;
-  border-radius: 22.5%;
+  border-radius: var(--radius-app-icon);
+  corner-shape: squircle;
   background: linear-gradient(135deg, #1c5195, #5087c4 55%, #84bdf3);
   box-shadow:
     inset 0 0 0 0.5px rgb(255 255 255 / 0.25),
