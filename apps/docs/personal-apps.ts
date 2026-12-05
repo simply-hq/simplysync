@@ -17,7 +17,7 @@ const apps: PersonalApp[] = [
   {
     name: "Goalist",
     icon: "goalist",
-    availability: "Free on the web",
+    availability: "Free, installable web app (PWA)",
     description: "Choose one goal, break it into small actions, and see what to do today.",
     link: { label: "Open Goalist", href: "https://web.goalist.app/" },
   },
