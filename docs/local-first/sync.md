@@ -431,6 +431,8 @@ The engines send up to 500 envelopes and 4 MiB of UTF-8 JSON per HTTP push.
 They drain additional batches in the same sync pass. For a relay that reports a
 lower input-size limit, they retry smaller prefixes. An event that cannot fit
 on its own stays queued and reports `payloadTooLarge` with its local event ID.
+The iCloud transport [passes over it](./icloud.md#rows-too-large-for-icloud)
+instead.
 Storage quota responses still report `quotaExceeded`.
 
 A relay in a paid recovery window can return `402` on push. The engines keep

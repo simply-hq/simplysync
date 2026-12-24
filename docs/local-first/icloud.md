@@ -157,11 +157,26 @@ would.
 | `quotaExceeded` | `quotaExceeded` | Terminal: poller backs off to 5 minutes |
 | `requestRateLimited`, `zoneBusy` | `rateLimited` | Backs off, not terminal |
 | `serviceUnavailable`, `internalError` | `serverError` | Retries at the normal cadence |
-| `missingEntitlement`, `badContainer`, `limitExceeded`, `invalidArguments`, `serverRejectedRequest` | `badRequest` | Terminal |
+| `missingEntitlement`, `badContainer`, `invalidArguments`, `serverRejectedRequest` | `badRequest` | Terminal |
+| `limitExceeded` | None for a batch, `itemTooLarge` for one record | A batch is sent again in halves. See [Rows too large for iCloud](#rows-too-large-for-icloud) |
 | Network errors and anything else | `unreachable` | Retries at the normal cadence |
 
 A transport of your own can do the same by throwing
 `SyncTransportFailure(kind:message:)`.
+
+### Rows too large for iCloud
+
+CloudKit refuses a record above 1 MB, which is a row of about 740,000 plain
+characters once it is encrypted. The transport names such an event in
+`PushResult.tooLarge` and the engine passes over it, so every other change is
+still sent and pulled:
+
+- If the row was changed since, the large version is forgotten and the new one
+  syncs. Shortening the text is all it takes.
+- If the row was deleted, the deletion is sent without the row's values.
+- Otherwise the row stays on this device. The sync state is `notSynced`, not
+  terminal, and `getRelayStatuses()` reports `itemTooLarge` for iCloud, until
+  the row fits. The poller keeps its normal cadence.
 
 ## Production schema
 

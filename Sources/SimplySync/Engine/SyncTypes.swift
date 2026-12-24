@@ -113,7 +113,9 @@ public struct RelayStatus: Equatable {
     /// Most recent failure talking to a relay (sync or status probe). `kind` is
     /// the TS `SyncFailureKind` taxonomy this engine can produce: "authRejected"
     /// (401/403), "quotaExceeded" (413), "rateLimited" (429), "serverError"
-    /// (5xx), "badRequest" (other 4xx), or "unreachable" (network-level).
+    /// (5xx), "badRequest" (other 4xx), or "unreachable" (network-level), plus
+    /// "itemTooLarge": everything was sent and pulled except rows too large
+    /// for this transport (iCloud), which stay on this device.
     public struct Failure: Equatable {
         public let kind: String
         public let message: String

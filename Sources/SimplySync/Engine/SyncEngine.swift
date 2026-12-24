@@ -830,6 +830,7 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
         store.deleteMeta("push:\(base)")
         store.deleteMeta("backfill:\(base)")
         store.deleteMeta("epoch:\(base)")
+        store.deleteMeta("tooLarge:\(base)")
     }
 
     /// A relay whose event log is behind our pull cursor has lost data (wiped
@@ -1582,6 +1583,14 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
                     relayHealth[base] = RelayHealth(lastSyncedAt: Self.isoNow(), lastFailure: nil)
                 }
                 if let pushFailure { throw pushFailure }
+                let left = lock.withLock { store.leftBehind(base) }
+                if left > 0 {
+                    throw SyncTransportFailure(
+                        kind: Self.itemTooLarge,
+                        message: (left == 1 ? "1 item is too large to sync, so it stays on this device."
+                                            : "\(left) items are too large to sync, so they stay on this device.")
+                            + " Everything else is synced.")
+                }
                 anySuccess = true
             } catch {
                 let failure = classifyFailure(error)
@@ -1612,10 +1621,16 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
             let terminal = ["authRejected", "quotaExceeded", "payloadTooLarge", "badRequest"].contains(failure.kind)
             if terminal || failure.kind == "rateLimited" {
                 lock.withLock { pollIntervalMs = backoffPollMs }
+            } else if failure.kind == Self.itemTooLarge {
+                lock.withLock { pollIntervalMs = defaultPollMs } // the transport works, one row does not fit
             }
             setSyncState(.notSynced(error: failure.message, terminal: terminal, status: failure.status))
         }
     }
+
+    /// The failure kind of a pass that sent and pulled everything except a row
+    /// the transport can never hold (`PushResult.tooLarge`).
+    private static let itemTooLarge = "itemTooLarge"
 
     /// Map a thrown sync error to the TS `classifyError` taxonomy. HTTP errors
     /// carry a status; anything else (URLError etc.) is network-level, which we
@@ -1684,9 +1699,10 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
             throw SyncTransportFailure(kind: "payloadTooLarge",
                 message: "Event \(first.eventId) exceeds the 4 MiB relay push limit. Reduce the size of the local record before syncing.")
         }
+        var tooLarge: [String] = []
         while true {
             do {
-                _ = try await relay.push(Array(envelopes.prefix(count)))
+                tooLarge = try await relay.push(Array(envelopes.prefix(count))).tooLarge
                 break
             } catch {
                 let failure = classifyFailure(error)
@@ -1699,6 +1715,11 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
                 count /= 2
             }
         }
+        let deletions = try lock.withLock {
+            try isCurrent(identity, generation)
+                ? tooLarge.compactMap { try bareDeletion(eventId: $0, identity: identity) } : []
+        }
+        if !deletions.isEmpty { _ = try await relay.push(deletions) }
         let submitted = pending.prefix(count)
         let pushedAt = Self.isoNow()
         lock.withLock {
@@ -1708,15 +1729,35 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
             // its first backfill. A snapshot import of the same owner emptied
             // the outbox just the same, hence the generation.
             guard isCurrent(identity, generation) else { return }
-            for item in submitted {
+            for item in submitted where !tooLarge.contains(item.eventId) {
                 // `pushed_at` marks "reached at least one relay" — keep the earliest via coalesce.
                 try? store.driver?.exec(
                     "update \"\(Store.outboxTable)\" set pushed_at = coalesce(pushed_at, ?) where event_id = ?",
                     [.text(pushedAt), .text(item.eventId)])
             }
+            // The cursor moves past an event that is too large, or it would stay
+            // first in the queue for good, also after its row was shortened.
+            store.passOver(tooLarge, base: base)
             if let last = submitted.last?.eventId { store.setMeta(cursorKey, last) }
         }
         return count
+    }
+
+    /// The deletion of a row whose values make the event too large, without
+    /// those values: peers keep the ones they have and mark the row deleted.
+    /// Passed over instead, the row would stay on every other device. nil unless
+    /// the row still stands deleted at this version. Caller holds the lock.
+    private func bareDeletion(eventId: String, identity: Identity) throws -> SyncEnvelope? {
+        for table in schema.tableNames {
+            guard let row = try store.driver?.select(
+                "select id, \"createdAt\", \"updatedAt\", \"isDeleted\" from \"\(table)\" where \"updatedAt\" = ? and \"isDeleted\" = 1",
+                [.text(eventId)]).first, case .text(let rowId)? = row["id"] else { continue }
+            return try Envelope.encrypt(
+                identity: identity, eventId: eventId, deviceId: deviceId, createdAt: Self.isoNow(),
+                payload: SyncPayload(schemaVersion: config.schemaVersion, table: table, op: "upsert",
+                                     rowId: rowId, hlc: eventId, value: Store.rowToJson(row)))
+        }
+        return nil
     }
 
     /// A relay added after the bounded outbox was pruned still needs the current
@@ -2102,7 +2143,8 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
         // A transport the app supplied (iCloud, …) has no `/v1/status` to probe:
         // its reachability is simply how the last sync pass went.
         if transportFactory?(base, identity) != nil {
-            status.reachable = health?.lastSyncedAt != nil && health?.lastFailure == nil
+            status.reachable = health?.lastSyncedAt != nil
+                && (health?.lastFailure == nil || health?.lastFailure?.kind == Self.itemTooLarge)
             return status
         }
         guard let url = URL(string: base) else { return status }

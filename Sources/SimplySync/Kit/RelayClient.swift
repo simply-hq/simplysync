@@ -58,9 +58,14 @@ public struct RelayClient {
     public struct PushResult {
         public let accepted: Int
         public let duplicate: Int
-        public init(accepted: Int, duplicate: Int) {
+        /// Event ids this transport can never store because of their size. The
+        /// engine passes over them and sends the rest; a live row among them is
+        /// reported as `itemTooLarge`. Throw instead when a later try could work.
+        public let tooLarge: [String]
+        public init(accepted: Int, duplicate: Int, tooLarge: [String] = []) {
             self.accepted = accepted
             self.duplicate = duplicate
+            self.tooLarge = tooLarge
         }
     }
     public struct PullResult {

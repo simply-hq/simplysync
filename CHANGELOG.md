@@ -14,6 +14,12 @@ operators) observe without any code change on their side.
   through it uploads every current row again. Before, only new edits went up
   while the engine reported "synced". Stop syncing through iCloud before
   calling `deleteEverything()`; see `docs/local-first/icloud.md`.
+- **Behaviour change:** Swift, iCloud: a row above CloudKit's 1 MB record limit
+  no longer stops sync. The engine passes over it, syncs everything else, and
+  reports `itemTooLarge` until the row fits. Before, the event stayed first in
+  the queue for good and blocked downloads too. A batch CloudKit finds too
+  large is sent again in halves. App-supplied transports can name such events
+  in the new `PushResult.tooLarge`.
 - Swift engine: a relay or iCloud copy found to be wiped is uploaded again in
   the same `sync()` call, not at the next poll.
 

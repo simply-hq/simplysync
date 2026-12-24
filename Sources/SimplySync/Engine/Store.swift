@@ -252,9 +252,35 @@ final class Store {
                 if relayBases.contains(base) { continue }
                 deleteMeta("push:\(base)")
                 deleteMeta("backfill:\(base)")
+                deleteMeta("tooLarge:\(base)")
             }
         }
         return count
+    }
+
+    /// Remember events passed over because `base` finds them too large to store.
+    func passOver(_ eventIds: [String], base: String) {
+        guard !eventIds.isEmpty else { return }
+        let known = getMeta("tooLarge:\(base)")?.split(separator: "\n").map(String.init) ?? []
+        setMeta("tooLarge:\(base)", Set(known + eventIds).sorted().joined(separator: "\n"))
+    }
+
+    /// How many live rows `base` lacks because they are too large for it. An
+    /// event whose row was changed since, here or on another device, or was
+    /// deleted, no longer matters and is forgotten.
+    func leftBehind(_ base: String) -> Int {
+        let key = "tooLarge:\(base)"
+        guard let ids = getMeta(key)?.split(separator: "\n").map(String.init) else { return 0 }
+        let live = ids.filter { id in
+            schema.tableNames.contains { table in
+                // A failed read counts as live: never forget a row by mistake.
+                (try? driver?.select(
+                    "select 1 from \"\(table)\" where \"updatedAt\" = ? and \"isDeleted\" = 0 limit 1",
+                    [.text(id)]))?.isEmpty != true
+            }
+        }
+        if live.isEmpty { deleteMeta(key) } else if live.count < ids.count { setMeta(key, live.joined(separator: "\n")) }
+        return live.count
     }
 
     /// Whether an event id already sits in the outbox. The write path asks this
@@ -328,7 +354,7 @@ final class Store {
             try driver.exec("delete from \"\(Self.seenTable)\"")
             try driver.exec(
                 "delete from \"\(Self.metaTable)\" where key glob 'cursor:*' or key glob 'push:*' "
-                    + "or key glob 'backfill:*' or key glob 'epoch:*'")
+                    + "or key glob 'backfill:*' or key glob 'epoch:*' or key glob 'tooLarge:*'")
             try driver.exec(
                 "insert or replace into \"\(Self.metaTable)\" (key, value) values (?, '1')",
                 [.text(Self.carryDeferredKey)])
@@ -455,15 +481,15 @@ final class Store {
 
     /// What a snapshot carries between devices, as in TypeScript: the owner's
     /// data (`hlc:*`, `cursor:*`, `epoch:*`, `relay:history`, …) but never this
-    /// device's delivery state. `push:`/`backfill:` say what this outbox
+    /// device's delivery state. `push:`/`backfill:`/`tooLarge:` say what this outbox
     /// delivered, and the outbox is not in the file: carrying them would make
     /// the importer skip re-seeding rows the exporter never sent. The re-key
     /// carry marker is likewise about this device's deferred table, which a
     /// snapshot does not carry either, and the `owner:` keys are about this
     /// database: the importer sets its own.
     static func isPortableMetaKey(_ key: String) -> Bool {
-        !key.hasPrefix("push:") && !key.hasPrefix("backfill:") && key != carryDeferredKey
-            && !key.hasPrefix("owner:")
+        !key.hasPrefix("push:") && !key.hasPrefix("backfill:") && !key.hasPrefix("tooLarge:")
+            && key != carryDeferredKey && !key.hasPrefix("owner:")
     }
 
     /// Every row of every schema table (tombstones and system columns

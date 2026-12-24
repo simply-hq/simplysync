@@ -38,6 +38,9 @@ public struct CloudKitTransport: SyncTransport {
     /// CloudKit's cap on records per modify operation. The engine pushes larger
     /// batches; they are re-chunked here.
     static let maxRecordsPerOperation = 400
+    /// CloudKit takes 1 MB per record, assets aside. This stays a little under
+    /// it, because what CloudKit adds to a record is not documented.
+    static let maxEnvelopeBytes = 990_000
 
     let database: any CloudKitDatabase
     let zoneID: CKRecordZone.ID
@@ -84,28 +87,44 @@ public struct CloudKitTransport: SyncTransport {
         let encoder = JSONEncoder()
         var accepted = 0
         var duplicate = 0
-        for chunk in Self.chunks(events, size: Self.maxRecordsPerOperation) {
-            let records = try chunk.map { try Self.record(for: $0, zoneID: zoneID, encoder: encoder) }
-            let results: [CKRecord.ID: Result<Void, Error>]
+        var tooLarge: [String] = []
+        var records: [CKRecord] = []
+        for event in events {
+            let record = try Self.record(for: event, zoneID: zoneID, encoder: encoder)
+            if (record[Self.envelopeField] as? String ?? "").utf8.count > Self.maxEnvelopeBytes {
+                tooLarge.append(event.eventId)
+            } else {
+                records.append(record)
+            }
+        }
+        var chunks = Self.chunks(records, size: Self.maxRecordsPerOperation)
+        while !chunks.isEmpty {
+            let chunk = chunks.removeFirst()
+            var refused: [CKRecord] = []
             do {
-                results = try await database.saveRecords(records)
+                let results = try await database.saveRecords(chunk)
+                for record in chunk {
+                    guard case .failure(let error)? = results[record.recordID] else { accepted += 1; continue }
+                    switch (error as? CKError)?.code {
+                    case .serverRecordChanged?: duplicate += 1 // already parked: a relay's "duplicate"
+                    case .limitExceeded?: refused.append(record)
+                    default: throw error
+                    }
+                }
+            } catch let error as CKError where error.code == .limitExceeded {
+                refused = chunk
             } catch {
                 throw failure(afterPushing: error)
             }
-            for result in results.values {
-                switch result {
-                case .success:
-                    accepted += 1
-                case .failure(let error):
-                    if (error as? CKError)?.code == .serverRecordChanged {
-                        duplicate += 1 // this eventId is already parked: a relay's "duplicate"
-                    } else {
-                        throw failure(afterPushing: error)
-                    }
-                }
+            // The limit can be the request's, so send what was refused in
+            // halves. A record refused on its own is too large itself.
+            if chunk.count == 1 {
+                tooLarge += refused.map(\.recordID.recordName)
+            } else {
+                chunks.insert(contentsOf: Self.chunks(refused, size: (refused.count + 1) / 2), at: 0)
             }
         }
-        return RelayClient.PushResult(accepted: accepted, duplicate: duplicate)
+        return RelayClient.PushResult(accepted: accepted, duplicate: duplicate, tooLarge: tooLarge)
     }
 
     public func pull(after cursor: String) async throws -> RelayClient.PullResult {
