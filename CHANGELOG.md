@@ -7,6 +7,16 @@ Entries marked
 **Behaviour change** alter what existing adopters (app developers or relay
 operators) observe without any code change on their side.
 
+## Unreleased
+
+- **Behaviour change:** Swift, iCloud: when the owner's zone was deleted (a
+  "Delete iCloud copy" button, or iCloud Settings), a device that had synced
+  through it uploads every current row again. Before, only new edits went up
+  while the engine reported "synced". Stop syncing through iCloud before
+  calling `deleteEverything()`; see `docs/local-first/icloud.md`.
+- Swift engine: a relay or iCloud copy found to be wiped is uploaded again in
+  the same `sync()` call, not at the next poll.
+
 ## 0.1.0 — 2026-12-06
 
 - HTTP clients on TypeScript, Swift and Kotlin split large outboxes at the

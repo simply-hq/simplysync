@@ -843,6 +843,9 @@ public final class SyncEngine: ObservableObject, @unchecked Sendable {
             guard !reseedingRelays.contains(base) else { return }
             reseedingRelays.insert(base)
             resetRelaySyncState(base: base)
+            // Upload it now: this pass still ends as "synced", and an app that
+            // is closed before the next poll would leave the relay empty.
+            syncRequested = true
         }
         backfillOutboxForNewRelay(base: base)
     }

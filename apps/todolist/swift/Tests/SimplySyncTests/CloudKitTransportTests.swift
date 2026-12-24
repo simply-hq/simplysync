@@ -56,6 +56,19 @@ final class CloudKitTransportTests: XCTestCase {
         XCTAssertEqual(CloudKitTransport.failure(for: partial).kind, "quotaExceeded")
     }
 
+    func testAMissingZoneIsRecognisedAlsoInsideABatchSave() {
+        func partial(_ code: CKError.Code) -> CKError {
+            CKError(.partialFailure, userInfo: [CKPartialErrorsByItemIDKey: [
+                CKRecord.ID(recordName: "a", zoneID: zone): CKError(code),
+            ]])
+        }
+        XCTAssertTrue(CloudKitTransport.isZoneMissing(CKError(.zoneNotFound)))
+        XCTAssertTrue(CloudKitTransport.isZoneMissing(CKError(.userDeletedZone)))
+        XCTAssertTrue(CloudKitTransport.isZoneMissing(partial(.zoneNotFound)))
+        XCTAssertFalse(CloudKitTransport.isZoneMissing(partial(.serverRecordChanged)))
+        XCTAssertFalse(CloudKitTransport.isZoneMissing(URLError(.timedOut)))
+    }
+
     func testTheFactoryLeavesRelaysToTheRelayClient() throws {
         let identity = try IdentityDeriver.derive(from: IdentityDeriver.createRecoveryKey())
         let factory = CloudKitTransport.factory(containerIdentifier: "iCloud.com.example.app")

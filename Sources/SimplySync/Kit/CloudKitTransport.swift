@@ -90,7 +90,7 @@ public struct CloudKitTransport: SyncTransport {
             do {
                 results = try await database.saveRecords(records)
             } catch {
-                throw Self.failure(for: error)
+                throw failure(afterPushing: error)
             }
             for result in results.values {
                 switch result {
@@ -100,7 +100,7 @@ public struct CloudKitTransport: SyncTransport {
                     if (error as? CKError)?.code == .serverRecordChanged {
                         duplicate += 1 // this eventId is already parked: a relay's "duplicate"
                     } else {
-                        throw Self.failure(for: error)
+                        throw failure(afterPushing: error)
                     }
                 }
             }
@@ -109,10 +109,12 @@ public struct CloudKitTransport: SyncTransport {
     }
 
     public func pull(after cursor: String) async throws -> RelayClient.PullResult {
+        // This process had to make the zone although we pulled from one before:
+        // it was deleted, and what the push just parked is only part of the log.
+        if Self.createdZones.remove(zoneID.zoneName), let lost = Self.lostZoneError(cursor: cursor) { throw lost }
         var position = cursor
         var events: [SyncEnvelope] = []
         let decoder = JSONDecoder()
-        var restartedOnce = false
         while true {
             let page: CloudKitChanges
             do {
@@ -120,16 +122,19 @@ public struct CloudKitTransport: SyncTransport {
             } catch {
                 switch (error as? CKError)?.code {
                 case .zoneNotFound?, .userDeletedZone?:
-                    // CloudKit's twin of a relay's 404 "unknown owner": nothing is
-                    // parked here yet. The next push recreates the zone.
+                    // CloudKit's twin of a relay's 404 "unknown owner". With no
+                    // cursor nothing is parked here yet; with one, the zone was
+                    // deleted and the engine must upload every row again.
+                    Self.ensuredZones.remove(zoneID.zoneName)
+                    if let lost = Self.lostZoneError(cursor: cursor) { throw lost }
                     return RelayClient.PullResult(events: [], nextCursor: cursor)
-                case .changeTokenExpired? where !restartedOnce:
-                    // The server forgot our token. Re-read from the start; the
-                    // engine's seen-set and LWW apply make re-seen events a no-op.
-                    restartedOnce = true
-                    position = ""
-                    events.removeAll()
-                    continue
+                case .changeTokenExpired?:
+                    // Either CloudKit forgot our token, or another device made a
+                    // deleted zone again under the same name. The second lacks
+                    // events only this device had uploaded, and the two look the
+                    // same, so answer as above. CloudKit dedupes the re-upload,
+                    // and the engine then reads from the start.
+                    throw Self.lostZoneError(cursor: cursor) ?? Self.failure(for: error)
                 default:
                     throw Self.failure(for: error)
                 }
@@ -157,37 +162,52 @@ public struct CloudKitTransport: SyncTransport {
 
     /// Remove every parked event and blob chunk for this owner (a "Delete iCloud copy" button).
     /// A zone that is already gone counts as deleted. Local data is untouched.
+    ///
+    /// Stop syncing through iCloud first (`setTransports`, then `await sync()`
+    /// for a pass already running): a device that still does finds its copy
+    /// gone and uploads it again.
     public func deleteEverything() async throws {
         do {
             try await database.deleteZone(zoneID)
-        } catch {
-            if (error as? CKError)?.code == .zoneNotFound { return }
+        } catch where !Self.isZoneMissing(error) {
             throw Self.failure(for: error)
-        }
+        } catch {} // already gone
         Self.ensuredZones.remove(zoneID.zoneName)
     }
 
-    /// The zone must exist before the first save. Created once per process per
-    /// owner; saving an existing zone is idempotent on CloudKit's side anyway.
+    /// The zone must exist before the first save. Checked once per process per
+    /// owner. One that had to be made is remembered in `createdZones`, so the
+    /// pull that follows can tell a first upload (no cursor) from a zone that
+    /// was deleted (a cursor) and must get every row again, not just new ones.
     /// Shared with `CloudKitBlobStore`, which saves into the same zone.
     static func ensureZone(_ zoneID: CKRecordZone.ID, in database: any CloudKitDatabase) async throws {
         guard !ensuredZones.contains(zoneID.zoneName) else { return }
         do {
-            try await database.createZone(zoneID)
+            if try await !database.zoneExists(zoneID) {
+                try await database.createZone(zoneID)
+                createdZones.insert(zoneID.zoneName)
+            }
         } catch {
             throw Self.failure(for: error)
         }
         ensuredZones.insert(zoneID.zoneName)
     }
 
-    final class EnsuredZones: @unchecked Sendable {
+    final class ZoneNames: @unchecked Sendable {
         private let lock = NSLock()
         private var names = Set<String>()
         func contains(_ name: String) -> Bool { lock.withLock { names.contains(name) } }
         func insert(_ name: String) { lock.withLock { _ = names.insert(name) } }
-        func remove(_ name: String) { lock.withLock { _ = names.remove(name) } }
+        @discardableResult
+        func remove(_ name: String) -> Bool { lock.withLock { names.remove(name) != nil } }
     }
-    static let ensuredZones = EnsuredZones()
+    static let ensuredZones = ZoneNames()
+    static let createdZones = ZoneNames()
+
+    private func failure(afterPushing error: Error) -> SyncTransportFailure {
+        if Self.isZoneMissing(error) { Self.ensuredZones.remove(zoneID.zoneName) }
+        return Self.failure(for: error)
+    }
 
     // MARK: Pure helpers (unit-tested without an iCloud account)
 
@@ -218,6 +238,20 @@ public struct CloudKitTransport: SyncTransport {
               let data = try? NSKeyedArchiver.archivedData(withRootObject: token, requiringSecureCoding: true)
         else { return nil }
         return data.base64EncodedString()
+    }
+
+    static func isZoneMissing(_ error: Error) -> Bool {
+        guard let ck = error as? CKError else { return false }
+        return ck.code == .zoneNotFound || ck.code == .userDeletedZone
+            || ck.partialErrorsByItemID?.values.contains(where: isZoneMissing) == true
+    }
+
+    /// The zone we pulled from is gone. Answers like a relay that lost the
+    /// account, a 404 with a cursor, which makes the engine forget this
+    /// transport and upload every row again. nil without a cursor: the account
+    /// is empty, not lost.
+    static func lostZoneError(cursor: String) -> Error? {
+        cursor.isEmpty ? nil : RelayClient.RelayError.http(status: 404, body: "iCloud zone not found")
     }
 
     static func chunks<T>(_ items: [T], size: Int) -> [[T]] {
@@ -265,6 +299,7 @@ public struct CloudKitTransport: SyncTransport {
 /// The CloudKit calls the transport makes, so tests can run it against an
 /// in-memory database (`FakeCloudKitDatabase`) without an iCloud account.
 protocol CloudKitDatabase: Sendable {
+    func zoneExists(_ zoneID: CKRecordZone.ID) async throws -> Bool
     func createZone(_ zoneID: CKRecordZone.ID) async throws
     func deleteZone(_ zoneID: CKRecordZone.ID) async throws
     /// Not atomic: one result per record. A name that is already there fails
@@ -281,8 +316,18 @@ struct CloudKitChanges {
 }
 
 extension CKDatabase: CloudKitDatabase {
+    func zoneExists(_ zoneID: CKRecordZone.ID) async throws -> Bool {
+        do {
+            _ = try await recordZone(for: zoneID)
+            return true
+        } catch where CloudKitTransport.isZoneMissing(error) {
+            return false
+        }
+    }
+
     func createZone(_ zoneID: CKRecordZone.ID) async throws {
-        _ = try await modifyRecordZones(saving: [CKRecordZone(zoneID: zoneID)], deleting: [])
+        let outcome = try await modifyRecordZones(saving: [CKRecordZone(zoneID: zoneID)], deleting: [])
+        _ = try outcome.saveResults[zoneID]?.get()
     }
 
     func deleteZone(_ zoneID: CKRecordZone.ID) async throws {

@@ -86,10 +86,15 @@ It behaves like a relay at every step the engine relies on:
 - **The cursor is opaque.** The zone's `CKServerChangeToken` is archived into
   the engine's string cursor, stored as `cursor:icloud`. An empty or unreadable
   cursor reads from the beginning, which is safe because applies are idempotent
-  under last-writer-wins. If CloudKit expires the token, the transport re-reads
-  the zone once.
+  under last-writer-wins.
 - **A missing zone is an unknown owner.** Pulling before anything was pushed
   returns an empty page, like a relay's `404`. The first push creates the zone.
+- **A zone that was deleted is a wiped relay.** When this device has pulled from
+  the zone before and it is gone, or was made again since, the transport answers
+  `404` with a cursor. The engine then [uploads every current row
+  again](./sync.md#the-relays-data-is-reset-or-lost) in the same `sync()` call.
+  An expired token gets the same answer, because CloudKit does not say which of
+  the two happened; iCloud drops what it already has.
 - **Progress is tracked per transport.** iCloud has its own `push:icloud` and
   `cursor:icloud` keys, so it and any relays advance independently. An outbox
   event is pruned only once every configured transport has acknowledged it.
@@ -98,9 +103,14 @@ It behaves like a relay at every step the engine relies on:
   pass succeeded, with no usage numbers.
 
 To remove an owner's iCloud copy, for example behind a "Delete iCloud copy"
-button, delete its zone. Its blob chunks go with it. Local data is untouched.
+button, stop syncing through iCloud, then delete the zone. Its blob chunks go
+with it. Local data is untouched. A device that still syncs through iCloud finds
+the copy gone and uploads its rows again, so turn iCloud off on every device to
+keep the copy deleted.
 
 ```swift
+engine.setTransports([])
+await engine.sync() // lets a pass that is already running finish
 try await CloudKitTransport(containerIdentifier: container, ownerId: ownerId)
     .deleteEverything()
 ```
