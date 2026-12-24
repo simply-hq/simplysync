@@ -39,7 +39,7 @@ public struct CloudKitTransport: SyncTransport {
     /// batches; they are re-chunked here.
     static let maxRecordsPerOperation = 400
 
-    let database: CKDatabase
+    let database: any CloudKitDatabase
     let zoneID: CKRecordZone.ID
 
     /// - Parameters:
@@ -54,7 +54,7 @@ public struct CloudKitTransport: SyncTransport {
         )
     }
 
-    init(database: CKDatabase, zoneID: CKRecordZone.ID) {
+    init(database: any CloudKitDatabase, zoneID: CKRecordZone.ID) {
         self.database = database
         self.zoneID = zoneID
     }
@@ -86,16 +86,13 @@ public struct CloudKitTransport: SyncTransport {
         var duplicate = 0
         for chunk in Self.chunks(events, size: Self.maxRecordsPerOperation) {
             let records = try chunk.map { try Self.record(for: $0, zoneID: zoneID, encoder: encoder) }
-            let outcome: (saveResults: [CKRecord.ID: Result<CKRecord, Error>],
-                          deleteResults: [CKRecord.ID: Result<Void, Error>])
+            let results: [CKRecord.ID: Result<Void, Error>]
             do {
-                outcome = try await database.modifyRecords(
-                    saving: records, deleting: [],
-                    savePolicy: .ifServerRecordUnchanged, atomically: false)
+                results = try await database.saveRecords(records)
             } catch {
                 throw Self.failure(for: error)
             }
-            for result in outcome.saveResults.values {
+            for result in results.values {
                 switch result {
                 case .success:
                     accepted += 1
@@ -112,17 +109,14 @@ public struct CloudKitTransport: SyncTransport {
     }
 
     public func pull(after cursor: String) async throws -> RelayClient.PullResult {
-        var token = Self.token(from: cursor)
+        var position = cursor
         var events: [SyncEnvelope] = []
         let decoder = JSONDecoder()
         var restartedOnce = false
         while true {
-            let page: (modificationResultsByID: [CKRecord.ID: Result<CKDatabase.RecordZoneChange.Modification, Error>],
-                       deletions: [CKDatabase.RecordZoneChange.Deletion],
-                       changeToken: CKServerChangeToken,
-                       moreComing: Bool)
+            let page: CloudKitChanges
             do {
-                page = try await database.recordZoneChanges(inZoneWith: zoneID, since: token)
+                page = try await database.changes(in: zoneID, since: position)
             } catch {
                 switch (error as? CKError)?.code {
                 case .zoneNotFound?, .userDeletedZone?:
@@ -133,22 +127,18 @@ public struct CloudKitTransport: SyncTransport {
                     // The server forgot our token. Re-read from the start; the
                     // engine's seen-set and LWW apply make re-seen events a no-op.
                     restartedOnce = true
-                    token = nil
+                    position = ""
                     events.removeAll()
                     continue
                 default:
                     throw Self.failure(for: error)
                 }
             }
-            for result in page.modificationResultsByID.values {
-                guard case .success(let modification) = result,
-                      let envelope = Self.envelope(from: modification.record, decoder: decoder) else { continue }
-                events.append(envelope)
-            }
-            token = page.changeToken
+            events += page.records.compactMap { Self.envelope(from: $0, decoder: decoder) }
+            position = page.nextCursor
             if !page.moreComing { break }
         }
-        return RelayClient.PullResult(events: events, nextCursor: Self.cursor(from: token) ?? cursor)
+        return RelayClient.PullResult(events: events, nextCursor: position)
     }
 
     // ponytail: no stream compaction. A relay's POST /v1/streams/compact has no
@@ -168,16 +158,10 @@ public struct CloudKitTransport: SyncTransport {
     /// Remove every parked event and blob chunk for this owner (a "Delete iCloud copy" button).
     /// A zone that is already gone counts as deleted. Local data is untouched.
     public func deleteEverything() async throws {
-        let outcome: (saveResults: [CKRecordZone.ID: Result<CKRecordZone, Error>],
-                      deleteResults: [CKRecordZone.ID: Result<Void, Error>])
         do {
-            outcome = try await database.modifyRecordZones(saving: [], deleting: [zoneID])
+            try await database.deleteZone(zoneID)
         } catch {
             if (error as? CKError)?.code == .zoneNotFound { return }
-            throw Self.failure(for: error)
-        }
-        if case .failure(let error)? = outcome.deleteResults[zoneID],
-           (error as? CKError)?.code != .zoneNotFound {
             throw Self.failure(for: error)
         }
         Self.ensuredZones.remove(zoneID.zoneName)
@@ -186,24 +170,24 @@ public struct CloudKitTransport: SyncTransport {
     /// The zone must exist before the first save. Created once per process per
     /// owner; saving an existing zone is idempotent on CloudKit's side anyway.
     /// Shared with `CloudKitBlobStore`, which saves into the same zone.
-    static func ensureZone(_ zoneID: CKRecordZone.ID, in database: CKDatabase) async throws {
+    static func ensureZone(_ zoneID: CKRecordZone.ID, in database: any CloudKitDatabase) async throws {
         guard !ensuredZones.contains(zoneID.zoneName) else { return }
         do {
-            _ = try await database.modifyRecordZones(saving: [CKRecordZone(zoneID: zoneID)], deleting: [])
+            try await database.createZone(zoneID)
         } catch {
             throw Self.failure(for: error)
         }
         ensuredZones.insert(zoneID.zoneName)
     }
 
-    private final class EnsuredZones: @unchecked Sendable {
+    final class EnsuredZones: @unchecked Sendable {
         private let lock = NSLock()
         private var names = Set<String>()
         func contains(_ name: String) -> Bool { lock.withLock { names.contains(name) } }
         func insert(_ name: String) { lock.withLock { _ = names.insert(name) } }
         func remove(_ name: String) { lock.withLock { _ = names.remove(name) } }
     }
-    private static let ensuredZones = EnsuredZones()
+    static let ensuredZones = EnsuredZones()
 
     // MARK: Pure helpers (unit-tested without an iCloud account)
 
@@ -275,6 +259,50 @@ public struct CloudKitTransport: SyncTransport {
         default:
             return SyncTransportFailure(kind: "unreachable", message: ck.localizedDescription)
         }
+    }
+}
+
+/// The CloudKit calls the transport makes, so tests can run it against an
+/// in-memory database (`FakeCloudKitDatabase`) without an iCloud account.
+protocol CloudKitDatabase: Sendable {
+    func createZone(_ zoneID: CKRecordZone.ID) async throws
+    func deleteZone(_ zoneID: CKRecordZone.ID) async throws
+    /// Not atomic: one result per record. A name that is already there fails
+    /// with `serverRecordChanged`.
+    func saveRecords(_ records: [CKRecord]) async throws -> [CKRecord.ID: Result<Void, Error>]
+    /// One page of changes after `cursor` ("" = from the beginning).
+    func changes(in zoneID: CKRecordZone.ID, since cursor: String) async throws -> CloudKitChanges
+}
+
+struct CloudKitChanges {
+    var records: [CKRecord]
+    var nextCursor: String
+    var moreComing: Bool
+}
+
+extension CKDatabase: CloudKitDatabase {
+    func createZone(_ zoneID: CKRecordZone.ID) async throws {
+        _ = try await modifyRecordZones(saving: [CKRecordZone(zoneID: zoneID)], deleting: [])
+    }
+
+    func deleteZone(_ zoneID: CKRecordZone.ID) async throws {
+        let outcome = try await modifyRecordZones(saving: [], deleting: [zoneID])
+        try outcome.deleteResults[zoneID]?.get()
+    }
+
+    func saveRecords(_ records: [CKRecord]) async throws -> [CKRecord.ID: Result<Void, Error>] {
+        try await modifyRecords(
+            saving: records, deleting: [],
+            savePolicy: .ifServerRecordUnchanged, atomically: false
+        ).saveResults.mapValues { $0.map { _ in } }
+    }
+
+    func changes(in zoneID: CKRecordZone.ID, since cursor: String) async throws -> CloudKitChanges {
+        let page = try await recordZoneChanges(inZoneWith: zoneID, since: CloudKitTransport.token(from: cursor))
+        return CloudKitChanges(
+            records: page.modificationResultsByID.values.compactMap { try? $0.get().record },
+            nextCursor: CloudKitTransport.cursor(from: page.changeToken) ?? cursor,
+            moreComing: page.moreComing)
     }
 }
 #endif
